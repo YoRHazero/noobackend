@@ -1,0 +1,22 @@
+# General
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Environments
+.env
+.venv
+env/
+venv/
+ENV/
+
+# IDEs
+.idea/
+.vscode/
+
+# Project specific
+assets/
+static/
+temp/
+*.log
+.DS_Store
