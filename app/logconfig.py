@@ -3,6 +3,8 @@ from rich.logging import RichHandler
 import site
 
 LEVEL = logging.DEBUG
+
+
 def setup_logging():
     fmt = "%(name)s - %(message)s"
     app_logger = logging.getLogger("noobackend")
@@ -21,10 +23,7 @@ def setup_logging():
         pass
     rich_handler = RichHandler(
         rich_tracebacks=True,
-        tracebacks_show_locals=True,
         tracebacks_suppress=suppress_paths,
-        locals_max_length=10,
-        locals_max_string=200,
         show_time=False,
         show_path=False,
     )
@@ -37,4 +36,3 @@ def setup_logging():
             pass
     app_logger.addHandler(rich_handler)
     app_logger.info(f"Logging is set up with level {logging.getLevelName(LEVEL)}")
-    
