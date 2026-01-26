@@ -1,9 +1,8 @@
-from fastapi import APIRouter, Request, HTTPException, Query, Response
+from fastapi import APIRouter, Query
 from typing import Annotated, Literal
 from app.dependencies import settingDep, grismBoxDep, sourceLocationMetaDep, refBasenameDep
 from app.schemas import DispersionTraceResponse, ExtractedSpectrumResponse, SourcePositionResponse
 import numpy as np
-from jwstnoobfriend.navigation import FootPrint
 from astropy.coordinates import SkyCoord
 router = APIRouter(
     prefix="/source",

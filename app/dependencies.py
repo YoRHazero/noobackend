@@ -90,11 +90,17 @@ def get_counterpart_result(
     if ref_basename in counterpart_cache:
         counterpart_result = counterpart_cache[ref_basename]
     else:
-        counterpart_result = clear_box.counterpart(
-            grism_info=grism_info,
-            stage_grism=stage_grism,
-            stage_image=stage_clear,
-        )
+        try:
+            counterpart_result = clear_box.counterpart(
+                grism_info=grism_info,
+                stage_grism=stage_grism,
+                stage_image=stage_clear,
+            )
+        except Exception as e:
+            logger.exception("Failed to calculate counterpart.", exc_info=e)
+            raise HTTPException(
+                status_code=500, detail="Failed to calculate counterpart."
+            )
         counterpart_cache[ref_basename] = counterpart_result
     return counterpart_result
 
@@ -142,7 +148,7 @@ def get_grism_offset(
         dy = grism_ref_point_in_ref[1] - ref_point[1]
         grism_offset_cache[cache_key] = (int(dx), int(dy))
         return (int(dx), int(dy))
-    except Exception as e:
+    except Exception:
         logger.exception("Failed to calculate grism offset.")
         raise HTTPException(status_code=500, detail="Failed to calculate grism offset.")
 

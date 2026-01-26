@@ -21,6 +21,9 @@ class SourceCatalogBase(SQLModel):
     z: float | None = Field(
         default=None, description="The redshift of the source, if available."
     )
+    user: str | None = Field(
+        default=None, description="The user who created this source.", index=True
+    )
     tags: list[str] = Field(
         default_factory=list,
         sa_type=JSON,

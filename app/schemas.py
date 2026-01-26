@@ -483,3 +483,13 @@ class PaginatedCatalogResponse(SQLModel):
     total: int
     page: int
     page_size: int
+
+
+class PlotConfiguration(BaseModel):
+    show_subtracted_models: bool = True
+    show_posterior_predictive: bool = True
+    show_individual_models: bool = True
+    x_min: float | None = None
+    x_max: float | None = None
+    y_min: float | None = None
+    y_max: float | None = None

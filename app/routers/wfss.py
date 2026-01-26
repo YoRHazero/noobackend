@@ -13,11 +13,8 @@ from app.schemas import (
 )
 import numpy as np
 from typing import Annotated
-from jwstnoobfriend.navigation import FootPrint
-from astropy.coordinates import SkyCoord
 
 import logging
-import time
 
 logger = logging.getLogger("noobackend.routers.wfss")
 
