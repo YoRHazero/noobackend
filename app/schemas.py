@@ -99,6 +99,24 @@ class PercentileFluxResponse(BaseModel):
     )
 
 
+class EmissionMaskRegionItem(BaseModel):
+    center_x: float = Field(..., description="The x-coordinate of the region center.")
+    center_y: float = Field(..., description="The y-coordinate of the region center.")
+    max_value: int = Field(..., description="The maximum value in this region.")
+    max_overlap: int = Field(
+        ..., description="The maximum number of overlapping frames in this region."
+    )
+    area: int = Field(..., description="The area (pixel count) of this region.")
+
+
+class EmissionMaskRegionsResponse(BaseModel):
+    group_id: int = Field(..., description="The group ID.")
+    regions: list[EmissionMaskRegionItem] = Field(
+        ...,
+        description="List of emission mask regions with their centers and max values.",
+    )
+
+
 # ----------------------------------- Image ---------------------------------- #
 class PngResponse:
     @classmethod
@@ -261,6 +279,10 @@ class WaveRange(BaseModel):
 class ExtractionConfiguration(BaseModel):
     aperture_size: int = Field(
         default=5, description="The aperture size (in pixels) for spectrum extraction."
+    )
+    offset: int = Field(
+        default=0,
+        description="The offset (in pixels along the spatial direction) for spectrum extraction.",
     )
     extract_mode: Literal["GRISMR", "GRISMC"] = Field(
         default="GRISMR", description="The grism mode for spectrum extraction."
@@ -473,6 +495,9 @@ class FitJobStatusResponse(BaseModel):
 
 
 class CatalogItemResponse(SourceCatalogBase):
+    best_model_name: str | None = None
+    plot_url_dict: dict[str, str] | None = None
+    posterior_url_dict: dict[str, str] | None = None
     model_comparison_plot_url: str | None = None
     best_model_plot_url: str | None = None
     best_model_posterior_url: str | None = None
@@ -493,3 +518,4 @@ class PlotConfiguration(BaseModel):
     x_max: float | None = None
     y_min: float | None = None
     y_max: float | None = None
+    theme: str | None = None

@@ -1,15 +1,17 @@
-from fastapi import APIRouter, Request, HTTPException, Query, Response
+from fastapi import APIRouter, Request, HTTPException, Query, Response, BackgroundTasks
 from app.dependencies import (
     grismBoxDep,
     settingDep,
     grismOffsetDep,
     groupBoxDep,
     get_grism_offset,
+    emissionMaskDep,
 )
 from app.schemas import (
     ArrayBufferResponses,
     GrismOffsetResponse,
     PercentileFluxResponse,
+    EmissionMaskRegionsResponse,
 )
 import numpy as np
 from typing import Annotated
@@ -229,3 +231,128 @@ async def grism_err(
     return Response(
         content=err_bytes, media_type="application/octet-stream", headers=headers
     )
+
+
+@router.get(
+    "/emission_mask/{group_id}",
+    responses=ArrayBufferResponses.build(
+        description="Get the emission mask data as a binary array buffer."
+    ),
+)
+def emission_mask(
+    group_id: int,
+    request: Request,
+    mask_result: emissionMaskDep,
+    background_tasks: BackgroundTasks,
+):
+    mask_data = mask_result["mask"]
+    mask_bytes = mask_data.tobytes()
+
+    # Schedule background preloading for next group_ids
+    preloader = request.app.state.preloader
+    background_tasks.add_task(preloader.schedule_preload, group_id)
+
+    headers = {
+        "x-data-x-start": str(mask_result["x_start"]),
+        "x-data-x-end": str(mask_result["x_end"]),
+        "x-data-y-start": str(mask_result["y_start"]),
+        "x-data-y-end": str(mask_result["y_end"]),
+        "x-mask-format": mask_result["dtype_str"],
+        "x-mask-frames": str(mask_result["num_frames"]),
+    }
+    return Response(
+        content=mask_bytes, media_type="application/octet-stream", headers=headers
+    )
+
+
+@router.get(
+    "/emission_mask_regions/{group_id}",
+    response_model=EmissionMaskRegionsResponse,
+)
+async def emission_mask_regions(
+    group_id: int,
+    mask_result: emissionMaskDep,
+):
+    """
+    Analyze the emission mask and return regions with value > 0.
+    For each connected region, returns the center and max value.
+    """
+    from scipy import ndimage
+
+    mask_data = mask_result["mask"]
+    x_start = mask_result["x_start"]
+    y_start = mask_result["y_start"]
+
+    # Create binary mask for connected component labeling
+    binary_mask = mask_data > 0
+
+    # Label connected regions
+    labeled_array, num_features = ndimage.label(binary_mask)
+
+    regions = []
+    for region_id in range(1, num_features + 1):
+        # Get mask for this region
+        region_mask = labeled_array == region_id
+
+        # Find value with max overlaps (population count) in this region
+        region_values = mask_data[region_mask]
+
+        # Find peak value by bit count
+        unique_vals = np.unique(region_values)
+        max_val = 0
+        max_overlap = 0
+
+        for val in unique_vals:
+            if val == 0:
+                continue
+            # Python 3.10+ integer bit_count
+            pop = int(val).bit_count()
+            if pop > max_overlap:
+                max_overlap = pop
+                max_val = val
+            elif pop == max_overlap:
+                # Tie-break with higher integer value
+                if val > max_val:
+                    max_val = val
+
+        # Find pixels with the best value (max overlap) in this region
+        # Note: We use max_val here which is the specific bitmask with highest density
+        val_mask = (mask_data == max_val) & region_mask
+
+        # If max_val is 0 (shouldn't happen if region_mask has True), fallback to max int
+        if max_val == 0:
+            max_val = int(np.max(region_values))
+            max_overlap = int(max_val).bit_count()
+            val_mask = (mask_data == max_val) & region_mask
+
+        # Get coordinates of max value pixels and compute their center
+        coords = np.where(val_mask)
+        if len(coords[0]) > 0:
+            center_y = float(np.mean(coords[0])) + y_start
+            center_x = float(np.mean(coords[1])) + x_start
+        else:
+            # Fallback to region center if something went wrong
+            coords = np.where(region_mask)
+            center_y = float(np.mean(coords[0])) + y_start
+            center_x = float(np.mean(coords[1])) + x_start
+
+        # Get area of the region
+        area = int(np.sum(region_mask))
+
+        regions.append(
+            {
+                "center_x": center_x,
+                "center_y": center_y,
+                "max_value": int(max_val),
+                "max_overlap": max_overlap,
+                "area": area,
+            }
+        )
+
+    # Sort by max_overlap descending, then area
+    regions.sort(key=lambda r: (r["max_overlap"], r["area"]), reverse=True)
+
+    return {
+        "group_id": group_id,
+        "regions": regions,
+    }

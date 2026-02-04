@@ -57,15 +57,24 @@ def generate_default_fit_plot(
     wave: np.ndarray,
     flux: np.ndarray,
     err: np.ndarray,
-    fitted_models: list[FitModel],
+    trace: az.InferenceData,
+    fit_config: FitConfiguration,
     waic_info: dict[str, float] | None,
     save_path: Path,
-    model_name: str | None = None,
 ):
     """
     Generate the default fit plot (legacy behavior).
     Visualizes Data (subtracted if model is marked), Individual Models, and Total Model.
+
+    Args:
+        trace: ArviZ InferenceData object for extracting posterior statistics
+        fit_config: FitConfiguration containing model_name and models list (for structure, not values)
     """
+    model_name = fit_config.model_name
+
+    # Extract posterior median values from trace
+    summary_df = az.summary(trace, kind="stats", hdi_prob=0.68, stat_focus="median")
+
     # 1. Prepare Data
     subtracted_flux = flux.copy()
 
@@ -74,33 +83,46 @@ def generate_default_fit_plot(
     total_model_dense = np.zeros_like(wave_dense)
     plotted_models = []
 
-    # Calculate model values
-    for model in fitted_models:
+    # Calculate model values using posterior median from trace
+    for model in fit_config.models:
         if not model.active:
             continue
 
-        # Calculate on original wave grid for subtraction
-        y_model_orig = np.zeros_like(wave)
-        if model.kind == "linear":
-            y_model_orig = model.k * (wave - model.x0) + model.b
-        elif model.kind == "gaussian":
-            y_model_orig = model.amplitude * np.exp(
-                -0.5 * ((wave - model.mu) / model.sigma) ** 2
-            )
+        # Get parameter values from trace summary
+        try:
+            if model.kind == "linear":
+                k = float(summary_df.loc[f"{model.name}_k", "median"])
+                b = float(summary_df.loc[f"{model.name}_b", "median"])
+                x0 = model.x0  # x0 is fixed, not sampled
+
+                # Calculate on original wave grid for subtraction
+                y_model_orig = k * (wave - x0) + b
+                # Calculate on dense grid for plotting
+                y_model_dense = k * (wave_dense - x0) + b
+
+            elif model.kind == "gaussian":
+                amplitude = float(summary_df.loc[f"{model.name}_amplitude", "median"])
+                mu = float(summary_df.loc[f"{model.name}_mu", "median"])
+                sigma = float(summary_df.loc[f"{model.name}_sigma", "median"])
+
+                # Calculate on original wave grid for subtraction
+                y_model_orig = amplitude * np.exp(-0.5 * ((wave - mu) / sigma) ** 2)
+                # Calculate on dense grid for plotting
+                y_model_dense = amplitude * np.exp(
+                    -0.5 * ((wave_dense - mu) / sigma) ** 2
+                )
+            else:
+                logger.warning(f"Unknown model kind: {model.kind}, skipping.")
+                continue
+
+        except KeyError as e:
+            logger.warning(f"Parameter not found in trace for model {model.name}: {e}")
+            continue
 
         # Default Subtraction Logic: Always subtract models marked as 'subtracted'
         if model.subtracted:
             subtracted_flux -= y_model_orig
         else:
-            # Calculate on dense grid for plotting
-            y_model_dense = np.zeros_like(wave_dense)
-            if model.kind == "linear":
-                y_model_dense = model.k * (wave_dense - model.x0) + model.b
-            elif model.kind == "gaussian":
-                y_model_dense = model.amplitude * np.exp(
-                    -0.5 * ((wave_dense - model.mu) / model.sigma) ** 2
-                )
-
             # Default: Always show individual models
             plotted_models.append(
                 {
@@ -172,6 +194,7 @@ def generate_custom_fit_plot(
     wave: np.ndarray,
     flux: np.ndarray,
     err: np.ndarray,
+    spectrum_2d: np.ndarray | None,
     fitted_models: list[FitModel],
     waic_info: dict[str, float] | None,
     trace: az.InferenceData | None = None,
@@ -207,7 +230,7 @@ def generate_custom_fit_plot(
             )
 
         # Customized Subtraction Logic
-        if config.show_subtracted_models and model.subtracted:
+        if model.subtracted and not config.show_subtracted_models:
             subtracted_flux -= y_model_orig
         else:
             # Calculate on dense grid
@@ -235,7 +258,32 @@ def generate_custom_fit_plot(
     if config.theme == "dark":
         plt.style.use("dark_background")
 
-    fig, ax = plt.subplots(figsize=(12, 7))
+    if spectrum_2d is not None and spectrum_2d.size > 0:
+        fig, (ax_2d, ax) = plt.subplots(
+            nrows=2,
+            figsize=(12, 9),
+            gridspec_kw={"height_ratios": [1, 4]},
+            sharex=True,
+        )
+        spectrum_2d = np.nan_to_num(spectrum_2d, nan=0.0, posinf=0.0, neginf=0.0)
+        vmin, vmax = np.nanpercentile(spectrum_2d, [5, 95])
+        if vmin == vmax:
+            vmin = float(np.nanmin(spectrum_2d))
+            vmax = float(np.nanmax(spectrum_2d))
+        extent = [wave.min(), wave.max(), 0, spectrum_2d.shape[0]]
+        ax_2d.imshow(
+            spectrum_2d,
+            aspect="auto",
+            origin="lower",
+            extent=extent,
+            cmap="magma",
+            vmin=vmin,
+            vmax=vmax,
+        )
+        ax_2d.set_ylabel("Spatial Pixel")
+        ax_2d.set_title("2D Spectrum")
+    else:
+        fig, ax = plt.subplots(figsize=(12, 7))
 
     # Plot Posterior Predictive
     if (

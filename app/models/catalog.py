@@ -77,6 +77,9 @@ class SpectralFitResult(SQLModel, table=True):
     full_results_json: str = Field(
         ..., description="The full fitting results stored as a JSON string."
     )
+    fit_request_json: str = Field(
+        ..., description="The full fitting request stored as a JSON string."
+    )
     saved_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
     source: SourceCatalog = Relationship(back_populates="spectral_fit_results")

@@ -27,6 +27,12 @@ app.add_middleware(
         "x-data-width",
         "x-data-height",
         "x-data-dtype",
+        "x-data-x-start",
+        "x-data-y-start",
+        "x-data-x-end",
+        "x-data-y-end",
+        "x-mask-format",
+        "x-mask-frames",
     ],  # expose custom headers
 )
 

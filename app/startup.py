@@ -44,6 +44,7 @@ async def lifespan(app: FastAPI):
     app.state.box_group = box_group
     app.state.counterpart_cache = LRUCache(maxsize=5)
     app.state.grism_offset_cache = LRUCache(maxsize=len(grism_box))
+    app.state.emission_mask_cache = LRUCache(maxsize=5)
 
     # -------------------------- Setup Preloader Service ------------------------- #
     preloader = PreloaderService(
@@ -51,6 +52,7 @@ async def lifespan(app: FastAPI):
         grism_box=grism_box,
         box_group=box_group,
         counterpart_cache=app.state.counterpart_cache,
+        emission_mask_cache=app.state.emission_mask_cache,
         settings=settings,
     )
     app.state.preloader = preloader

@@ -14,7 +14,14 @@ from functools import partial
 from typing import Optional
 
 from cachetools import LRUCache
+from jwstnoobfriend.extraction import NoobCutout
+from jwstnoobfriend.extraction.detector import (
+    create_emission_mask,
+    filter_dilated_mask,
+    subtract_continuum,
+)
 from jwstnoobfriend.navigation import FileBox
+import numpy as np
 
 from app.config import EnvironmentSettings
 
@@ -27,6 +34,7 @@ class PreloadTask:
 
     group_id: int
     ref_basename: str
+    task_type: str = "counterpart"  # "counterpart" or "emission_mask"
 
 
 class PreloaderService:
@@ -43,12 +51,14 @@ class PreloaderService:
         grism_box: FileBox,
         box_group: dict[int, FileBox],
         counterpart_cache: LRUCache,
+        emission_mask_cache: LRUCache,
         settings: EnvironmentSettings,
     ):
         self.clear_box = clear_box
         self.grism_box = grism_box
         self.box_group = box_group
         self.counterpart_cache = counterpart_cache
+        self.emission_mask_cache = emission_mask_cache
         self.settings = settings
 
         # Task queue and tracking
@@ -106,27 +116,32 @@ class PreloaderService:
             ref_info = group_box[0]
             ref_basename = ref_info.basename
 
-            # Check if already cached
-            if ref_basename in self.counterpart_cache:
-                logger.debug(
-                    f"Group ID {next_group_id} (basename: {ref_basename}) "
-                    f"already cached, skipping"
-                )
-                continue
+            # Schedule counterpart preload if not cached
+            if ref_basename not in self.counterpart_cache:
+                async with self.task_lock:
+                    pending_key = (next_group_id, "counterpart")
+                    if pending_key not in self.pending_tasks:
+                        self.pending_tasks.add(pending_key)
+                        task = PreloadTask(
+                            group_id=next_group_id,
+                            ref_basename=ref_basename,
+                            task_type="counterpart",
+                        )
+                        await self.task_queue.put(task)
+                        preload_group_ids.append(next_group_id)
 
-            # Check if already pending
-            async with self.task_lock:
-                if next_group_id in self.pending_tasks:
-                    logger.debug(f"Group ID {next_group_id} already pending, skipping")
-                    continue
-
-                # Mark as pending
-                self.pending_tasks.add(next_group_id)
-
-            # Create and queue task
-            task = PreloadTask(group_id=next_group_id, ref_basename=ref_basename)
-            await self.task_queue.put(task)
-            preload_group_ids.append(next_group_id)
+            # Schedule emission mask preload if not cached
+            if next_group_id not in self.emission_mask_cache:
+                async with self.task_lock:
+                    pending_key = (next_group_id, "emission_mask")
+                    if pending_key not in self.pending_tasks:
+                        self.pending_tasks.add(pending_key)
+                        task = PreloadTask(
+                            group_id=next_group_id,
+                            ref_basename=ref_basename,
+                            task_type="emission_mask",
+                        )
+                        await self.task_queue.put(task)
 
         if preload_group_ids:
             logger.info(
@@ -146,13 +161,18 @@ class PreloaderService:
                 continue
 
             try:
-                await self._preload_counterpart(task)
+                if task.task_type == "counterpart":
+                    await self._preload_counterpart(task)
+                elif task.task_type == "emission_mask":
+                    await self._preload_emission_mask(task)
             except Exception as e:
-                logger.exception(f"Error preloading group_id {task.group_id}: {e}")
+                logger.exception(
+                    f"Error preloading {task.task_type} for group_id {task.group_id}: {e}"
+                )
             finally:
                 # Remove from pending tasks
                 async with self.task_lock:
-                    self.pending_tasks.discard(task.group_id)
+                    self.pending_tasks.discard((task.group_id, task.task_type))
 
                 self.task_queue.task_done()
 
@@ -199,3 +219,90 @@ class PreloaderService:
             f"Completed preload for group_id {task.group_id} "
             f"(basename: {task.ref_basename}) in {elapsed:.2f}s"
         )
+
+    async def _preload_emission_mask(self, task: PreloadTask):
+        """
+        Compute and cache the emission mask for a group.
+
+        The mask is computed by:
+        1. Creating a reference cutout based on the first image in the group
+        2. For each image in the group, computing the emission mask
+        3. Reprojecting and stacking all masks
+        4. Storing the result as uint8 array with boundary coordinates
+        """
+        start_time = time.time()
+        logger.info(f"Starting emission mask preload for group_id {task.group_id}")
+
+        # Double-check cache
+        if task.group_id in self.emission_mask_cache:
+            logger.info(
+                f"Emission mask for group_id {task.group_id} was cached while waiting, skipping"
+            )
+            return
+
+        group_box = self.box_group[task.group_id]
+        grism_stage = self.settings.grism_products_stage
+
+        # Get reference info for cutout
+        ref_info = group_box[0]
+        ref_cover = ref_info[grism_stage]
+
+        # Create reference cutout with padding
+        ref_cutout = NoobCutout(
+            target_wcs=ref_cover.wcs,
+            x_bounds=(-100, ref_cover.data.shape[1] + 100),
+            y_bounds=(-100, ref_cover.data.shape[0] + 100),
+        )
+
+        # Compute emission mask in thread pool
+        loop = asyncio.get_event_loop()
+        result = await loop.run_in_executor(
+            None,
+            partial(
+                self._compute_emission_mask,
+                group_box=group_box,
+                ref_cutout=ref_cutout,
+                grism_stage=grism_stage,
+            ),
+        )
+
+        # Store in cache with boundary info
+        self.emission_mask_cache[task.group_id] = result
+
+        elapsed = time.time() - start_time
+        logger.info(
+            f"Completed emission mask preload for group_id {task.group_id} in {elapsed:.2f}s"
+        )
+
+    def _compute_emission_mask(
+        self,
+        group_box: FileBox,
+        ref_cutout: NoobCutout,
+        grism_stage: str,
+    ) -> dict:
+        """Compute emission mask (CPU-intensive, runs in thread pool)."""
+        x_size = ref_cutout.x_bounds[1] - ref_cutout.x_bounds[0]
+        y_size = ref_cutout.y_bounds[1] - ref_cutout.y_bounds[0]
+        mask_array = np.zeros((len(group_box), y_size, x_size), dtype=bool)
+
+        for i, grism_info in enumerate(group_box.info_list):
+            cover = grism_info[grism_stage]
+            emission_only, _ = subtract_continuum(
+                cover.data, lam=1.0e4, p=0.05, pupil="GRISMR"
+            )
+            emission_mask = create_emission_mask(emission_only)
+            mask_reprojected = ref_cutout.get_cutout(
+                emission_mask, wcs=cover.wcs, extract_type="GRISM"
+            )
+            final_mask = filter_dilated_mask(np.nan_to_num(mask_reprojected, nan=0.0))
+            mask_array[i] = final_mask
+
+        mask_uint8 = np.round(np.sum(mask_array, axis=0)).astype(np.uint8)
+
+        return {
+            "mask": mask_uint8,
+            "x_start": ref_cutout.x_bounds[0],
+            "x_end": ref_cutout.x_bounds[1],
+            "y_start": ref_cutout.y_bounds[0],
+            "y_end": ref_cutout.y_bounds[1],
+        }

@@ -22,7 +22,8 @@ def extract_spectrum(
 ) -> dict[str, np.ndarray] | None:
     """
     Extract 1D spectrum from GrismBox based on extraction request.
-    Returns a dictionary with 'wavelength', 'flux_1d', 'error_1d' or None if failed.
+    Returns a dictionary with 'wavelength', 'flux_1d', 'error_1d', 'spectrum_2d',
+    and 'error_2d' or None if failed.
     """
     grism_box = _load_box(settings.grism_box_path)
     extraction_config = extraction_request.extraction_config
@@ -75,4 +76,6 @@ def extract_spectrum(
         "wavelength": wave[valid_mask],
         "flux_1d": flux_1d[valid_mask],
         "error_1d": error_1d[valid_mask],
+        "spectrum_2d": flux_2d[:, valid_mask],
+        "error_2d": error_2d[:, valid_mask],
     }

@@ -1,18 +1,21 @@
 from typing import Annotated
-from fastapi import APIRouter, Request, HTTPException, Body, Query
-from sqlmodel import select, func, desc
-from sqlalchemy.orm import selectinload
-from concurrent.futures import ProcessPoolExecutor
-import shutil
-
-from app.dependencies import fitBodyDep, cacheSessionDep, catalogSessionDep, settingDep
+from fastapi import APIRouter, Request, HTTPException, Body, Query, Response
+from pydantic import BaseModel
 from app.schemas import (
     FitJobStatusResponse,
     JobStatus,
     FitResultPayload,
     PaginatedCatalogResponse,
     CatalogItemResponse,
+    FitBodyRequest,
+    PlotConfiguration,
 )
+from sqlmodel import select, func, desc
+from sqlalchemy.orm import selectinload
+from concurrent.futures import ProcessPoolExecutor
+import shutil
+
+from app.dependencies import fitBodyDep, cacheSessionDep, catalogSessionDep, settingDep
 from app.models.fitjob import FitJob
 from app.models.catalog import SourceCatalog, SpectralFitResult
 from app.services.linefit import run_fit_job
@@ -34,13 +37,40 @@ async def submit_fit_job(
 ):
     job_id = fit_body.extraction.source_meta.source_id
 
-    job_record = FitJob(
-        id=job_id,
-        status=JobStatus.pending,
-        request_json=fit_body.model_dump_json(),
-        meta_json=fit_body.extraction.source_meta.model_dump_json(),
-    )
-    cache_session.add(job_record)
+    # Check for existing job
+    existing_job = cache_session.get(FitJob, job_id)
+    if existing_job:
+        if existing_job.status in [JobStatus.pending, JobStatus.processing]:
+            # If job is already running or pending, return current status
+            return FitJobStatusResponse(
+                job_id=job_id,
+                status=existing_job.status,
+                result=FitResultPayload.model_validate_json(existing_job.result_json)
+                if existing_job.result_json
+                else None,
+                error=existing_job.error_msg,
+            )
+        else:
+            # If job is completed or failed, we re-run it.
+            # Update existing record to pending
+            existing_job.status = JobStatus.pending
+            existing_job.request_json = fit_body.model_dump_json()
+            existing_job.meta_json = fit_body.extraction.source_meta.model_dump_json()
+            existing_job.result_json = None  # Clear previous results
+            existing_job.error_msg = None  # Clear previous errors
+
+            job_record = existing_job
+            cache_session.add(job_record)
+    else:
+        # Create new job
+        job_record = FitJob(
+            id=job_id,
+            status=JobStatus.pending,
+            request_json=fit_body.model_dump_json(),
+            meta_json=fit_body.extraction.source_meta.model_dump_json(),
+        )
+        cache_session.add(job_record)
+
     cache_session.commit()
     cache_session.refresh(job_record)
 
@@ -100,6 +130,7 @@ async def save_fit_result(
     cache_session: cacheSessionDep,
     catalog_session: catalogSessionDep,
     tags: Annotated[list[str], Body(default_factory=list, embed=True)],
+    user: Annotated[str | None, Body(embed=True)] = None,
 ):
     """
     Save fitting results from temporary storage to permanent assets directory
@@ -200,6 +231,7 @@ async def save_fit_result(
             pixel_y=int(source_meta.y) if source_meta.y is not None else 0,
             tags=tags,
             z=source_meta.z,
+            user=user,
         )
         catalog_session.add(source_catalog)
         catalog_session.flush()  # Ensure source_catalog.id is available
@@ -255,6 +287,7 @@ async def save_fit_result(
         posterior_url_dict=posterior_url_dict,
         model_comparison_plot_url=model_comparison_url or "",
         full_results_json=job_record.result_json,
+        fit_request_json=job_record.request_json,
     )
 
     catalog_session.add(spectral_fit_result)
@@ -300,6 +333,9 @@ async def list_catalog(
         item_data = source.model_dump()
 
         extra_fields = {
+            "best_model_name": None,
+            "plot_url_dict": None,
+            "posterior_url_dict": None,
             "model_comparison_plot_url": None,
             "best_model_plot_url": None,
             "best_model_posterior_url": None,
@@ -309,6 +345,13 @@ async def list_catalog(
             fit_res = source.spectral_fit_results[0]
 
             best_model = fit_res.best_model_name
+            extra_fields["best_model_name"] = best_model
+            extra_fields["plot_url_dict"] = (
+                fit_res.plot_url_dict if fit_res.plot_url_dict else None
+            )
+            extra_fields["posterior_url_dict"] = (
+                fit_res.posterior_url_dict if fit_res.posterior_url_dict else None
+            )
             extra_fields["model_comparison_plot_url"] = (
                 fit_res.model_comparison_plot_url
             )
@@ -327,3 +370,175 @@ async def list_catalog(
     return PaginatedCatalogResponse(
         total=total, page=page, page_size=page_size, items=response_items
     )
+
+
+@router.delete("/catalog/{source_id}/")
+async def delete_catalog_entry(
+    source_id: str,
+    catalog_session: catalogSessionDep,
+    settings: settingDep,
+):
+    source = catalog_session.get(SourceCatalog, source_id)
+    if not source:
+        raise HTTPException(
+            status_code=404, detail=f"Source catalog entry {source_id} not found."
+        )
+
+    # Delete asset files
+    assets_plots_dir = settings.ASSETS_FITTING_PLOT_DIR / source_id
+    assets_traces_dir = settings.ASSETS_FITTING_TRACE_DIR / source_id
+
+    if assets_plots_dir.exists():
+        shutil.rmtree(assets_plots_dir)
+        logger.info(f"Deleted assets plots directory for {source_id}")
+
+    if assets_traces_dir.exists():
+        shutil.rmtree(assets_traces_dir)
+        logger.info(f"Deleted assets traces directory for {source_id}")
+
+    # Delete from database
+    catalog_session.delete(source)
+    catalog_session.commit()
+
+    logger.info(f"Deleted source catalog entry {source_id}")
+
+    return {
+        "status": "success",
+        "message": f"Deleted source {source_id} and associated assets.",
+    }
+
+
+class FitPlotRequest(BaseModel):
+    source_id: str
+    model_name: str
+    config: PlotConfiguration | None = None
+
+
+@router.post("/plot/")
+async def generate_fit_plot(
+    request: FitPlotRequest,
+    catalog_session: catalogSessionDep,
+    settings: settingDep,
+):
+    source_id = request.source_id
+    model_name = request.model_name
+    config = request.config
+
+    # 1. Retrieve source catalog and spectral fit result
+    source = catalog_session.get(SourceCatalog, source_id)
+    if not source:
+        raise HTTPException(
+            status_code=404, detail=f"Source {source_id} not found in catalog."
+        )
+
+    if not source.spectral_fit_results:
+        raise HTTPException(
+            status_code=404,
+            detail=f"No spectral fit results found for source {source_id}.",
+        )
+
+    # Assuming we take the latest result or the only one
+    # If there are multiple, we might need a way to specify, but for now take the first
+    fit_result = source.spectral_fit_results[0]
+
+    # 2. Parse request and result
+    try:
+        fit_body = FitBodyRequest.model_validate_json(fit_result.fit_request_json)
+    except Exception as e:
+        logger.exception(f"Failed to parse request JSON for source {source_id}: {e}")
+        raise HTTPException(status_code=500, detail=f"Failed to parse fit request: {e}")
+
+    try:
+        result_payload = FitResultPayload.model_validate_json(
+            fit_result.full_results_json
+        )
+    except Exception as e:
+        logger.exception(f"Failed to parse result JSON for source {source_id}: {e}")
+        raise HTTPException(status_code=500, detail=f"Failed to parse fit result: {e}")
+
+    # 3. Get fit configuration for the specific model
+    fit_config = next((m for m in fit_body.fit if m.model_name == model_name), None)
+    if fit_config is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Model {model_name} not found in fit configuration for source {source_id}.",
+        )
+
+    # 5. Extract spectrum (wave, flux, err)
+    from app.services import spectrum
+
+    try:
+        spectrum_data = spectrum.extract_spectrum(
+            extraction_request=fit_body.extraction,
+            fit_config=fit_config,
+            settings=settings,
+        )
+    except Exception as e:
+        logger.exception(f"Failed to extract spectrum for job {source_id}: {e}")
+        raise HTTPException(status_code=500, detail=f"Failed to extract spectrum: {e}")
+
+    if spectrum_data is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"No spectrum data found for job {source_id}.",
+        )
+
+    wave = spectrum_data["wavelength"]
+    flux = spectrum_data["flux_1d"]
+    err = spectrum_data["error_1d"]
+    spectrum_2d = spectrum_data.get("spectrum_2d")
+
+    # 6. Retrieve fitted models and waic info
+    if model_name not in result_payload.results:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Model {model_name} not found in fit results for job {source_id}.",
+        )
+
+    single_result = result_payload.results[model_name]
+    fitted_models = single_result.fitted_models
+    waic_info = {"waic": single_result.waic, "waic_se": single_result.waic_se}
+
+    # 7. Load trace (check assets first since catalog items are saved)
+    trace_path = (
+        settings.ASSETS_FITTING_TRACE_DIR / source_id / single_result.trace_filename
+    )
+    if not trace_path.exists():
+        # Try temp dir as fallback (for unsaved jobs)
+        trace_path = (
+            settings.TEMP_FITTING_TRACE_DIR / source_id / single_result.trace_filename
+        )
+
+    if not trace_path.exists():
+        raise HTTPException(
+            status_code=404,
+            detail=f"Trace file not found for job {source_id}, model {model_name}.",
+        )
+
+    try:
+        import arviz as az
+
+        trace = az.from_netcdf(str(trace_path))
+    except Exception as e:
+        logger.warning(f"Failed to load trace for job {source_id}: {e}")
+        trace = None
+
+    # 8. Generate plot
+    from app.services.plotting import generate_custom_fit_plot
+
+    try:
+        buf = generate_custom_fit_plot(
+            wave=wave,
+            flux=flux,
+            err=err,
+            spectrum_2d=spectrum_2d,
+            fitted_models=fitted_models,
+            waic_info=waic_info,
+            trace=trace,
+            config=config,
+            model_name=model_name,
+        )
+        return Response(content=buf.getvalue(), media_type="image/png")
+    except Exception as e:
+        logger.exception(f"Failed to generate plot for job {source_id}: {e}")
+        raise HTTPException(status_code=500, detail=f"Failed to generate plot: {e}")
