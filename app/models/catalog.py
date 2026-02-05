@@ -99,7 +99,6 @@ class ModelResult(SQLModel, table=True):
     # Metrics
     waic: float | None = Field(default=None, index=True)
     waic_se: float | None = Field(default=None)
-    chi2: float | None = Field(default=None)
 
     is_best: bool = Field(default=False)
 
@@ -132,8 +131,14 @@ class ModelComponent(SQLModel, table=True):
 
     # Promoted Columns for Searchability
     amplitude: float | None = Field(default=None, index=True)
-    mu: float | None = Field(default=None, index=True)
-    sigma: float | None = Field(default=None)
+    amplitude_error: float | None = Field(
+        default=None, description="Standard error of amplitude"
+    )
+
+    fwhm_kms: float | None = Field(default=None, index=True, description="FWHM in km/s")
+    fwhm_kms_error: float | None = Field(
+        default=None, description="Standard error of FWHM in km/s"
+    )
 
     # Full config (Priors, Initial Values)
     parameters_json: dict = Field(default_factory=dict, sa_type=JSON)

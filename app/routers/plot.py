@@ -2,10 +2,8 @@ from fastapi import APIRouter, HTTPException, Response
 import logging
 
 from app.dependencies import catalogSessionDep, settingDep
-from app.models.catalog import SourceCatalog, FitResult, ModelResult
+from app.models.catalog import SourceCatalog, FitResult
 from app.schemas import (
-    FitResultPayload,
-    FitBodyRequest,
     FitPlotRequest,
 )
 
@@ -17,69 +15,132 @@ router = APIRouter(
 )
 
 
+@router.get("/fit/{job_id}/{model_name}")
+async def get_fit_plot(
+    job_id: str,
+    model_name: str,
+    catalog_session: catalogSessionDep,
+    settings: settingDep,
+):
+    """
+    On-demand generation of fit plot (GET request for <img> tags).
+    """
+    return await _generate_plot(
+        job_id=job_id,
+        model_name=model_name,
+        catalog_session=catalog_session,
+        settings=settings,
+        plot_type="fit",
+    )
+
+
+@router.get("/posterior/{job_id}/{model_name}")
+async def get_posterior_plot(
+    job_id: str,
+    model_name: str,
+    catalog_session: catalogSessionDep,
+    settings: settingDep,
+):
+    """
+    On-demand generation of posterior plot.
+    """
+    return await _generate_plot(
+        job_id=job_id,
+        model_name=model_name,
+        catalog_session=catalog_session,
+        settings=settings,
+        plot_type="posterior",
+    )
+
+
 @router.post("/fit/")
-async def generate_fit_plot(
+async def generate_fit_plot_post(
     request: FitPlotRequest,
     catalog_session: catalogSessionDep,
     settings: settingDep,
 ):
-    source_id = request.source_id
-    model_name = request.model_name
-    config = request.config
+    """
+    Custom fit plot generation with configuration (POST).
+    """
+    # Resolve job_id
+    job_id = request.job_id
+    if not job_id and request.source_id:
+        # Fallback to latest job for source
+        source = catalog_session.get(SourceCatalog, request.source_id)
+        if not source or not source.fit_results:
+            raise HTTPException(
+                status_code=404, detail="Source or fit results not found."
+            )
+        runs = sorted(source.fit_results, key=lambda x: x.created_at, reverse=True)
+        job_id = runs[0].job_id
 
-    # 1. Retrieve source catalog
-    source = catalog_session.get(SourceCatalog, source_id)
-    if not source:
+    if not job_id:
         raise HTTPException(
-            status_code=404, detail=f"Source {source_id} not found in catalog."
+            status_code=400, detail="Either job_id or source_id must be provided."
         )
 
-    if not source.fit_results:
-        raise HTTPException(
-            status_code=404,
-            detail=f"No fit results found for source {source_id}.",
-        )
+    return await _generate_plot(
+        job_id=job_id,
+        model_name=request.model_name,
+        catalog_session=catalog_session,
+        settings=settings,
+        plot_type="fit",
+        config=request.config,
+    )
 
-    # 2. Get the specific FitResult (Run)
-    # Strategy: Find the latest run (based on created_at)
-    # In future we might let user specify job_id in request
-    runs = sorted(source.fit_results, key=lambda x: x.created_at, reverse=True)
-    fit_result = runs[0]
-    job_id = fit_result.job_id
+
+async def _generate_plot(
+    job_id: str,
+    model_name: str,
+    catalog_session: catalogSessionDep,
+    settings: settingDep,
+    plot_type: str = "fit",
+    config: object = None,
+):
+    # Retrieve FitResult using job_id (it's unique in FitResult table)
+    # Using SQLModel select
+    from sqlmodel import select
+
+    statement = select(FitResult).where(FitResult.job_id == job_id)
+    results = catalog_session.exec(statement).all()
+    if not results:
+        raise HTTPException(
+            status_code=404, detail=f"FitResult for job {job_id} not found."
+        )
+    fit_result = results[0]
 
     # Check if request_json is available for re-extraction
     if not fit_result.request_json:
         raise HTTPException(
             status_code=400,
-            detail=f"Fit result {fit_result.id} is missing request parameters needed for plotting.",
+            detail=f"Fit result for job {job_id} is missing request parameters.",
         )
 
-    # 3. Parse fit request to get Config and Extraction Params
+    # Parse fit request
     try:
+        from app.schemas import FitBodyRequest
+
         fit_body = FitBodyRequest.model_validate(fit_result.request_json)
     except Exception as e:
         logger.exception(f"Failed to parse request JSON for job {job_id}: {e}")
         raise HTTPException(status_code=500, detail=f"Failed to parse fit request: {e}")
 
-    # 4. Find the specific ModelResult
+    # Find ModelResult
     model_result = next(
         (m for m in fit_result.model_results if m.model_label == model_name), None
     )
     if not model_result:
         raise HTTPException(
             status_code=404,
-            detail=f"Model {model_name} not found in fit result {fit_result.id}.",
+            detail=f"Model {model_name} not found in job {job_id}.",
         )
 
-    # 5. Get FitConfig for this model
+    # Get FitConfig
     fit_config = next((m for m in fit_body.fit if m.model_name == model_name), None)
     if fit_config is None:
-        raise HTTPException(
-            status_code=404,
-            detail=f"Configuration for model {model_name} not found in fit request.",
-        )
+        raise HTTPException(status_code=404, detail="Model config not found.")
 
-    # 6. Extract spectrum (wave, flux, err)
+    # Extract spectrum
     from app.services import spectrum
 
     try:
@@ -89,98 +150,84 @@ async def generate_fit_plot(
             settings=settings,
         )
     except Exception as e:
-        logger.exception(f"Failed to extract spectrum for job {job_id}: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to extract spectrum: {e}")
+        raise HTTPException(status_code=500, detail=f"Spectrum extraction failed: {e}")
 
     if spectrum_data is None:
-        raise HTTPException(
-            status_code=404,
-            detail=f"No spectrum data found for job {job_id}.",
-        )
+        raise HTTPException(status_code=404, detail="No spectrum data found.")
 
     wave = spectrum_data["wavelength"]
     flux = spectrum_data["flux_1d"]
     err = spectrum_data["error_1d"]
     spectrum_2d = spectrum_data.get("spectrum_2d")
 
-    # 7. Load trace (from assets, using relative path stored in ModelResult)
-    # trace_file is e.g. "trace_uuid.nc"
+    # Load trace
     if not model_result.trace_file:
-        raise HTTPException(
-            status_code=404,
-            detail=f"No trace file recorded for model {model_name}.",
-        )
+        raise HTTPException(status_code=404, detail="Trace file not recorded.")
 
     trace_path = settings.ASSETS_FITTING_TRACE_DIR / job_id / model_result.trace_file
 
-    if not trace_path.exists():
-        # Fallback to temp? No, catalog implies assets.
-        raise HTTPException(
-            status_code=404,
-            detail=f"Trace file not found at {trace_path}.",
-        )
+    import arviz as az
 
     try:
-        import arviz as az
-
-        trace = az.from_netcdf(str(trace_path))
+        if trace_path.exists():
+            trace = az.from_netcdf(str(trace_path))
+        else:
+            trace = None  # Some plots might work without trace? Fit plot usually needs it for uncertainty
+            if plot_type == "posterior":
+                raise HTTPException(
+                    status_code=404, detail="Trace file missing for posterior plot."
+                )
     except Exception as e:
-        logger.warning(f"Failed to load trace for job {job_id}: {e}")
+        logger.warning(f"Failed to load trace: {e}")
         trace = None
 
-    # 8. Reconstruct fitted_models and waic_info from database or recalculate?
-    # generate_custom_fit_plot takes `fitted_models` (list of FitModel objects) and `waic_info`.
-    # `waic_info` is easy:
-    waic_info = {"waic": model_result.waic, "waic_se": model_result.waic_se}
-
-    # `fitted_models`: We need to reconstruct the Pydantic objects from `ModelComponent`.
-    # ModelComponent has `parameters_json`.
-    # fit_config.models contains the configuration (priors etc), but not the *result* values if we modified them?
-    # Actually `fitted_models` in `FitResultPayload` contained the *initial* config + fitted values?
-    # Usually `FitModel` is the input config. The trace contains the posterior.
-    # The plotting function uses `fitted_models` to draw the components (usually by taking the best fit params from trace? or from the object?)
-    # Let's check `plotting.py` if possible. But assuming we need to reconstruct the objects.
-    # We can use `ModelComponent.parameters_json` to reconstruct the classes.
-
-    from app.schemas.fit_models import FitModel, FitGaussianModel, FitLinearModel
+    # Reconstruct fitted models
+    from app.schemas.fit_models import FitGaussianModel, FitLinearModel
 
     reconstructed_models = []
     for comp in model_result.components:
-        # comp.parameters_json is the dict dump
-        # We need to determine which class to use.
-        # comp.component_type might help, or the json "kind" field.
         try:
-            # Polymorphic loading
             if comp.component_type == "gaussian":
                 m = FitGaussianModel.model_validate(comp.parameters_json)
             elif comp.component_type == "linear":
                 m = FitLinearModel.model_validate(comp.parameters_json)
             else:
-                # Generic fallback or skip
-                logger.warning(f"Unknown component type {comp.component_type}")
                 continue
             reconstructed_models.append(m)
-        except Exception as e:
-            logger.warning(
-                f"Failed to reconstruct model component {comp.component_label}: {e}"
-            )
+        except Exception:
+            pass
 
-    # 9. Generate plot
-    from app.services.plotting import generate_custom_fit_plot
+    # Generate Plot
+    from app.services.plotting import generate_custom_fit_plot, generate_posterior_plot
 
     try:
-        buf = generate_custom_fit_plot(
-            wave=wave,
-            flux=flux,
-            err=err,
-            spectrum_2d=spectrum_2d,
-            fitted_models=reconstructed_models,
-            waic_info=waic_info,
-            trace=trace,
-            config=config,
-            model_name=model_name,
-        )
+        if plot_type == "fit":
+            waic_info = {"waic": model_result.waic, "waic_se": model_result.waic_se}
+            buf = generate_custom_fit_plot(
+                wave=wave,
+                flux=flux,
+                err=err,
+                spectrum_2d=spectrum_2d,
+                fitted_models=reconstructed_models,
+                waic_info=waic_info,
+                trace=trace,
+                config=config,
+                model_name=model_name,
+            )
+        elif plot_type == "posterior":
+            if trace is None:
+                raise HTTPException(
+                    status_code=400, detail="Trace required for posterior plot"
+                )
+            buf = generate_posterior_plot(
+                trace=trace,
+                fit_config=fit_config,
+                save_path=None,  # Return buffer
+            )
+        else:
+            raise HTTPException(status_code=400, detail="Unknown plot type")
+
         return Response(content=buf.getvalue(), media_type="image/png")
     except Exception as e:
-        logger.exception(f"Failed to generate plot for job {job_id}: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to generate plot: {e}")
+        logger.exception(f"Plot generation failed: {e}")
+        raise HTTPException(status_code=500, detail=f"Plot generation failed: {e}")

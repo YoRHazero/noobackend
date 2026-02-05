@@ -85,12 +85,6 @@ class SingleModelFitResult(BaseModel):
         ...,
         description="The filename where the fitting trace is stored in the temporary directory.",
     )
-    plot_file_url: str = Field(
-        ..., description="The URL of the fitting plot saved in assets."
-    )
-    plot_posterior_url: str = Field(
-        ..., description="The URL of the posterior plot saved in assets."
-    )
 
 
 class FitResultPayload(BaseModel):
@@ -103,9 +97,6 @@ class FitResultPayload(BaseModel):
     )
     best_model_name: str = Field(
         ..., description="The name of the best fitting model configuration."
-    )
-    model_comparison_plot_url: str = Field(
-        ..., description="The URL of the model comparison plot, if applicable."
     )
 
 
@@ -142,6 +133,7 @@ class PlotConfiguration(BaseModel):
 
 
 class FitPlotRequest(BaseModel):
-    source_id: str
+    source_id: str | None = None
+    job_id: str | None = None
     model_name: str
     config: PlotConfiguration | None = None

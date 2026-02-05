@@ -12,6 +12,7 @@ from app.schemas import (
     FitResultPayload,
     PaginatedCatalogResponse,
     CatalogItemResponse,
+    FitResultSummary,
     FitBodyRequest,
 )
 
@@ -76,6 +77,9 @@ async def save_fit_result(
 
     source_id = source_meta.source_id
 
+    # Determine user: explicit arg > job owner > None
+    final_user = user or job_record.user
+
     # 3. Create or update SourceCatalog entry
     source_catalog = catalog_session.get(SourceCatalog, source_id)
 
@@ -89,20 +93,22 @@ async def save_fit_result(
             pixel_y=int(source_meta.y) if source_meta.y is not None else 0,
             tags=tags,
             z=source_meta.z,
-            user=user,
+            user=final_user,
         )
         catalog_session.add(source_catalog)
         catalog_session.flush()
         logger.info(f"Created new source catalog entry for {source_id}")
     else:
         logger.info(f"Source catalog entry already exists for {source_id}")
+        if source_catalog.user is None and final_user is not None:
+            source_catalog.user = final_user
+            catalog_session.add(source_catalog)
 
     # 4. Create FitResult (The Run)
     fit_result = FitResult(
         source_id=source_id,
         job_id=job_id,
         best_model_name=result_payload.best_model_name,
-        global_priors=None,  # Placeholder if we have global constraints
         request_json=fit_body.model_dump(mode="json"),
     )
     catalog_session.add(fit_result)
@@ -111,32 +117,14 @@ async def save_fit_result(
     # 5. Process Models and Components
 
     # Asset Directories
-    # Structure: assets/fitting/plot/{job_id}/{model_name}_fit.png
+    # Structure: assets/fitting/trace/{job_id}
     # Note: We use job_id in path now to avoid collisions
-    assets_plots_dir = settings.ASSETS_FITTING_PLOT_DIR / job_id
     assets_traces_dir = settings.ASSETS_FITTING_TRACE_DIR / job_id
-    temp_plots_dir = (
-        settings.TEMP_FITTING_PLOT_DIR / source_id
-    )  # Old path logic was source_id, but fit runner uses job_id?
-    # Wait, the fit runner (linefit.py) probably used job_id or source_id?
-    # In fit.py we set job_id = uuid. In linefit.py it uses job_id.
-    # So temp dir is likely settings.TEMP_FITTING_PLOT_DIR / job_id
-
-    # Check if temp dirs use source_id or job_id.
-    # The fit runner uses `job_id`. In the old code `job_id` was `source_id`.
-    # Now `job_id` is UUID. So temp path is likely UUID based.
-    temp_plots_dir = settings.TEMP_FITTING_PLOT_DIR / job_id
     temp_traces_dir = settings.TEMP_FITTING_TRACE_DIR / job_id
 
-    assets_plots_dir.mkdir(parents=True, exist_ok=True)
     assets_traces_dir.mkdir(parents=True, exist_ok=True)
 
-    # Copy Assets
-    if temp_plots_dir.exists():
-        for f in temp_plots_dir.iterdir():
-            if f.is_file():
-                shutil.copy2(f, assets_plots_dir / f.name)
-
+    # Copy Assets (Traces only, plots are generated on-demand)
     if temp_traces_dir.exists():
         for f in temp_traces_dir.iterdir():
             if f.is_file():
@@ -154,7 +142,6 @@ async def save_fit_result(
             model_label=model_name,
             waic=res.waic,
             waic_se=res.waic_se,
-            # chi2 not in payload currently, can accept None
             is_best=is_best,
             trace_file=res.trace_filename,
         )
@@ -164,25 +151,36 @@ async def save_fit_result(
         # Populate Components
         # We need to map fitted_models (list of FitModel objects) to ModelComponent
         for model in res.fitted_models:
-            # model is Pydantic model e.g. FitGaussianModel
-            # It has .kind, .name, .active, ... and params like .amplitude
-
-            # Map params
-            amplitude = getattr(model, "amplitude", None)
-            mu = getattr(model, "mu", None)
-            sigma = getattr(model, "sigma", None)
-
             # Note: We dump the WHOLE model to JSON to preserve priors etc.
+            # This JSON includes 'posterior' now if present
             params_json = model.model_dump(mode="json")
+
+            # Extract Values and Errors from model.posterior
+            amplitude = None
+            fwhm_kms = None
+
+            amplitude_error = None
+            fwhm_kms_error = None
+
+            if model.posterior:
+                # Gaussian Posterior
+                if model.posterior.type == "gaussian":
+                    amplitude = model.posterior.amplitude
+                    fwhm_kms = model.posterior.fwhm_kms
+
+                    amplitude_error = model.posterior.amplitude_error
+                    fwhm_kms_error = model.posterior.fwhm_kms_error
+
+                # Linear model: User requested to skip parameter promotion (allow fall through to None)
 
             component = ModelComponent(
                 model_result_id=model_result.id,
                 component_label=model.name,
                 component_type=model.kind,
-                # physical_name logic could go here if we had user input for it. Default None
                 amplitude=amplitude,
-                mu=mu,
-                sigma=sigma,
+                amplitude_error=amplitude_error,
+                fwhm_kms=fwhm_kms,
+                fwhm_kms_error=fwhm_kms_error,
                 parameters_json=params_json,
             )
             catalog_session.add(component)
@@ -204,11 +202,15 @@ async def list_catalog(
     page: Annotated[int, Query(ge=1)] = 1,
     page_size: Annotated[int, Query(ge=1, le=100)] = 20,
     sort_desc: Annotated[bool, Query()] = True,
+    user: str | None = None,
 ):
     # Determine basic source list
     statement = select(SourceCatalog).options(
         selectinload(SourceCatalog.fit_results).selectinload(FitResult.model_results)
     )
+
+    if user:
+        statement = statement.where(SourceCatalog.user == user)
 
     if sort_desc:
         statement = statement.order_by(desc(SourceCatalog.created_at))
@@ -224,52 +226,30 @@ async def list_catalog(
     for source in results:
         item_data = source.model_dump()
 
-        # Compute legacy fields for frontend compatibility
-        best_model_name = None
-        plot_url_dict = {}
-        posterior_url_dict = {}
-        model_comparison_plot_url = None
-        best_model_plot_url = None
-        best_model_posterior_url = None
+        fit_history = []
 
-        # Find latest fit result
         if source.fit_results:
             # Sort by created_at desc
             runs = sorted(source.fit_results, key=lambda x: x.created_at, reverse=True)
-            latest_run = runs[0]
 
-            best_model_name = latest_run.best_model_name
-            job_id = latest_run.job_id
+            for run in runs:
+                trace_url_dict = {}
+                for m in run.model_results:
+                    if m.trace_file:
+                        trace_url_dict[m.model_label] = (
+                            f"/assets/{run.job_id}/{m.trace_file}"
+                        )
 
-            # Construct URLs dynamically: /assets/{job_id}/{model_name}_fit.png
-            # Assuming plot filename convention: {model_name}_fit.png and {model_name}_posterior.png
-            # And {source_id}_model_comparison.png -> Wait, previously it was source_id based?
-            # Now it should be job_id based to avoid collisions.
-            # linefit.py generates `source_id + "_model_comparison.png"`.
-            # If linefit.py uses job_id as primary identifier, it will be `job_id + ...`.
-            # We need to verify linefit.py behavior. Assuming it uses job_id now.
+                fit_history.append(
+                    FitResultSummary(
+                        job_id=run.job_id,
+                        created_at=run.created_at,
+                        best_model_name=run.best_model_name,
+                        trace_url_dict=trace_url_dict,
+                    )
+                )
 
-            model_comparison_plot_url = (
-                f"/assets/{job_id}/{job_id}_model_comparison.png"
-            )
-
-            for m in latest_run.model_results:
-                m_name = m.model_label
-                plot_url_dict[m_name] = f"/assets/{job_id}/{m_name}_fit.png"
-                posterior_url_dict[m_name] = f"/assets/{job_id}/{m_name}_posterior.png"
-
-            if best_model_name:
-                best_model_plot_url = plot_url_dict.get(best_model_name)
-                best_model_posterior_url = posterior_url_dict.get(best_model_name)
-
-        extra_fields = {
-            "best_model_name": best_model_name,
-            "plot_url_dict": plot_url_dict,
-            "posterior_url_dict": posterior_url_dict,
-            "model_comparison_plot_url": model_comparison_plot_url,
-            "best_model_plot_url": best_model_plot_url,
-            "best_model_posterior_url": best_model_posterior_url,
-        }
+        extra_fields = {"fit_history": fit_history}
 
         response_items.append(CatalogItemResponse(**item_data, **extra_fields))
 

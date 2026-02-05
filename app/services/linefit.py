@@ -21,9 +21,10 @@ from app.schemas import (
     SingleModelFitResult,
     PriorType,
 )
+from app.schemas.fit_models import GaussianPosterior, LinearPosterior
 from app.database import get_cache_engine
 from app.models.fitjob import FitJob
-from app.services import spectrum, plotting
+from app.services import spectrum
 
 import logging
 
@@ -174,7 +175,6 @@ def _calculate_statistics(
     waic = az.waic(trace, scale="log")
     waic_value = float(waic.elpd_waic)
     waic_se = float(waic.se)
-
     updated_config = original_config.model_copy(deep=True)
     try:
         summary_df = az.summary(
@@ -189,14 +189,42 @@ def _calculate_statistics(
 
             try:
                 if model.kind == "linear":
-                    model.k = float(summary_df.loc[f"{model.name}_k", "median"])
-                    model.b = float(summary_df.loc[f"{model.name}_b", "median"])
-                elif model.kind == "gaussian":
-                    model.amplitude = float(
-                        summary_df.loc[f"{model.name}_amplitude", "median"]
+                    k_val = float(summary_df.loc[f"{model.name}_k", "median"])
+                    b_val = float(summary_df.loc[f"{model.name}_b", "median"])
+                    x0_val = (
+                        model.x0
+                    )  # Standard practice: use input value for fixed params
+
+                    k_err = float(summary_df.loc[f"{model.name}_k", "sd"])
+                    b_err = float(summary_df.loc[f"{model.name}_b", "sd"])
+                    x0_err = None  # Fixed parameter has no error
+
+                    model.posterior = LinearPosterior(
+                        k=k_val,
+                        b=b_val,
+                        x0=x0_val,
+                        k_error=k_err,
+                        b_error=b_err,
+                        x0_error=x0_err,
                     )
-                    model.mu = float(summary_df.loc[f"{model.name}_mu", "median"])
-                    model.sigma = float(summary_df.loc[f"{model.name}_sigma", "median"])
+
+                elif model.kind == "gaussian":
+                    amp_val = float(summary_df.loc[f"{model.name}_amplitude", "median"])
+                    mu_val = float(summary_df.loc[f"{model.name}_mu", "median"])
+                    sigma_val = float(summary_df.loc[f"{model.name}_sigma", "median"])
+
+                    amp_err = float(summary_df.loc[f"{model.name}_amplitude", "sd"])
+                    mu_err = float(summary_df.loc[f"{model.name}_mu", "sd"])
+                    sigma_err = float(summary_df.loc[f"{model.name}_sigma", "sd"])
+
+                    model.posterior = GaussianPosterior(
+                        amplitude=amp_val,
+                        mu=mu_val,
+                        sigma=sigma_val,
+                        amplitude_error=amp_err,
+                        mu_error=mu_err,
+                        sigma_error=sigma_err,
+                    )
             except KeyError as e:
                 logger.warning(
                     f"Parameter not found in summary for model {model.name}: {e}"
@@ -207,7 +235,7 @@ def _calculate_statistics(
     return {
         "waic": waic_value,
         "waic_se": waic_se,
-        "posterior_median": updated_config.models,
+        "fitted_models": updated_config.models,
     }
 
 
@@ -248,40 +276,12 @@ def _run_single_fit_job(
         original_config=fit_config,
     )
 
-    plot_dir = settings.TEMP_FITTING_PLOT_DIR / job_id
-    plot_dir.mkdir(parents=True, exist_ok=True)
-    plot_filename = f"{fit_config.model_name}.png"
-
-    # Use new plotting service
-    # Default fit plot explicitly requires trace and fit_config to act on posterior
-    plotting.generate_default_fit_plot(
-        wave=wave,
-        flux=flux,
-        err=err,
-        trace=trace,
-        fit_config=fit_config,
-        waic_info={"waic": statistics["waic"], "waic_se": statistics["waic_se"]},
-        save_path=plot_dir / plot_filename,
-    )
-
-    plot_posterior_filename = f"{fit_config.model_name}_posterior.png"
-    plotting.generate_posterior_plot(
-        trace=trace,
-        fit_config=fit_config,
-        save_path=plot_dir / plot_posterior_filename,
-    )
-
-    plot_url = f"/temp/fitting_plots/{job_id}/{plot_filename}"
-    plot_posterior_url = f"/temp/fitting_plots/{job_id}/{plot_posterior_filename}"
-
     return SingleModelFitResult(
         model_name=fit_config.model_name,
         waic=statistics["waic"],
         waic_se=statistics["waic_se"],
-        fitted_models=statistics["posterior_median"],
+        fitted_models=statistics["fitted_models"],
         trace_filename=trace_filename,
-        plot_file_url=plot_url,
-        plot_posterior_url=plot_posterior_url,
     )
 
 
@@ -333,25 +333,9 @@ def run_fit_job(
         if best_model_name is None:
             raise RuntimeError("All fitting models failed.")
 
-        # Generate comparison plot if valid
-        model_comparison_plot_url = None
-        if len(traces_map) >= 2:
-            try:
-                plot_dir = settings.TEMP_FITTING_PLOT_DIR / job_id
-                plot_dir.mkdir(parents=True, exist_ok=True)
-                comp_filename = "model_comparison.png"
-                # Use new plotting service
-                plotting.generate_comparison_plot(traces_map, plot_dir / comp_filename)
-                model_comparison_plot_url = (
-                    f"/temp/fitting_plots/{job_id}/{comp_filename}"
-                )
-            except Exception as e:
-                logger.error(f"Failed to generate comparison plot: {e}")
-
         final_payload = FitResultPayload(
             results=fit_results_map,
             best_model_name=best_model_name,
-            model_comparison_plot_url=model_comparison_plot_url or "",
         )
         update_job_status(
             job_id=job_id,

@@ -77,7 +77,49 @@ class FitGenericModel(BaseModel):
     color: str
     subtracted: bool
     # Future Function Placeholder
-    posterior: None = None
+    posterior: Annotated[
+        "LinearPosterior | GaussianPosterior | None", Field(discriminator="type")
+    ] = None
+
+
+class LinearPosterior(BaseModel):
+    type: Literal["linear"] = "linear"
+    # Values (Posterior Mean/Median/Best)
+    k: float | None = None
+    b: float | None = None
+    x0: float | None = None
+    # Errors
+    k_error: float | None = None
+    b_error: float | None = None
+    x0_error: float | None = None
+
+
+class GaussianPosterior(BaseModel):
+    type: Literal["gaussian"] = "gaussian"
+    # Values
+    amplitude: float | None = None
+    mu: float | None = None
+    sigma: float | None = None
+    # Errors
+    amplitude_error: float | None = None
+    mu_error: float | None = None
+    sigma_error: float | None = None
+
+    @property
+    def fwhm_kms(self) -> float | None:
+        if self.mu and self.sigma and self.mu > 0:
+            C_KMS = 299792.458
+            return (2.355 * self.sigma / self.mu) * C_KMS
+        return None
+
+    @property
+    def fwhm_kms_error(self) -> float | None:
+        # Simple propagation: Delta(FWHM) = FWHM * (Delta(sigma)/sigma)
+        # roughly (2.355 * Delta(sigma) / mu) * c
+        if self.mu and self.sigma_error and self.mu > 0:
+            C_KMS = 299792.458
+            return (2.355 * self.sigma_error / self.mu) * C_KMS
+        return None
 
 
 class LinearPriors(BaseModel):
