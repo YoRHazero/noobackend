@@ -7,7 +7,7 @@ from app.dependencies import (
     get_grism_offset,
     emissionMaskDep,
 )
-from app.schemas import (
+from app.schemas.wfss import (
     ArrayBufferResponses,
     GrismOffsetResponse,
     PercentileFluxResponse,

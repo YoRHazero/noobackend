@@ -109,31 +109,59 @@ class JobStatus(str, Enum):
     processing = "processing"
     completed = "completed"
     failed = "failed"
+    saved = "saved"
 
 
 class FitJobStatusResponse(BaseModel):
     job_id: str = Field(..., description="The unique identifier for the fitting job.")
     status: JobStatus = Field(..., description="The current status of the fitting job.")
-    result: FitResultPayload | None = Field(
-        default=None, description="The fitting results if the job is completed."
-    )
     error: str | None = Field(
         default=None, description="The error message if the job failed."
     )
 
 
-class PlotConfiguration(BaseModel):
-    show_subtracted_models: bool = True
-    show_posterior_predictive: bool = True
-    show_individual_models: bool = True
-    x_min: float | None = None
-    x_max: float | None = None
-    y_min: float | None = None
-    y_max: float | None = None
+# --------------------------------- Summary ---------------------------------- #
 
 
-class FitPlotRequest(BaseModel):
-    source_id: str | None = None
-    job_id: str | None = None
+class ComponentSummary(BaseModel):
+    """
+    Lightweight scientific summary of a component (Gaussian/Linear).
+    """
+
+    name: str
+    physical_name: str | None = None
+    component_type: str  # "gaussian", "linear"
+
+    # Common metrics
+    amplitude: float | None = None
+    amplitude_error: float | None = None
+
+    fwhm_kms: float | None = None
+    fwhm_kms_error: float | None = None
+
+    # Line Center / Offset
+    center: float | None = None
+    center_error: float | None = None
+
+
+class ModelSummary(BaseModel):
+    """
+    Summary of a model configuration results.
+    """
+
     model_name: str
-    config: PlotConfiguration | None = None
+    waic: float
+    waic_se: float
+    is_best: bool = False
+    components: list[ComponentSummary]
+
+
+class FitJobSummaryResponse(BaseModel):
+    """
+    Detailed scientific summary of a completed fit job.
+    """
+
+    job_id: str
+    created_at: str | None = None  # ISO format string or datetime
+    best_model_name: str | None = None
+    results: list[ModelSummary]

@@ -1,6 +1,6 @@
 from fastapi import APIRouter, Request, HTTPException, Query, Response, BackgroundTasks
 from app.dependencies import clearBoxDep
-from app.schemas import (
+from app.schemas.image import (
     CounterpartCutoutResponse,
     CounterpartFootprintResponse,
     PngResponse,

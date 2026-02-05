@@ -8,13 +8,12 @@ import logging
 from app.dependencies import cacheSessionDep, catalogSessionDep, settingDep
 from app.models.fitjob import FitJob, JobStatus
 from app.models.catalog import SourceCatalog, FitResult, ModelResult, ModelComponent
-from app.schemas import (
-    FitResultPayload,
+from app.schemas.catalog import (
     PaginatedCatalogResponse,
     CatalogItemResponse,
     FitResultSummary,
-    FitBodyRequest,
 )
+from app.schemas.fit import FitResultPayload, SourceMetaBodyRequest
 
 logger = logging.getLogger("noobackend.routers.catalog")
 router = APIRouter(
@@ -30,169 +29,175 @@ async def save_fit_result(
     cache_session: cacheSessionDep,
     catalog_session: catalogSessionDep,
     tags: Annotated[list[str], Body(default_factory=list, embed=True)],
-    user: Annotated[str | None, Body(embed=True)] = None,
 ):
     """
     Save fitting results from temporary storage to permanent assets directory
     and transfer data from cache.db to catalog.db.
     """
-    # 1. Retrieve fit job from cache.db
-    job_record = cache_session.get(FitJob, job_id)
-    if job_record is None:
-        raise HTTPException(
-            status_code=404, detail=f"Fit job with ID {job_id} not found in cache."
-        )
+    # 1. Retrieve FitJob
+    job = cache_session.get(FitJob, job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail=f"FitJob {job_id} not found.")
 
-    if job_record.status != JobStatus.completed:
+    if job.status != JobStatus.completed:
         raise HTTPException(
             status_code=400,
-            detail=f"Fit job {job_id} is not completed (status: {job_record.status}).",
+            detail=f"FitJob {job_id} is not completed (status: {job.status}). Only completed jobs can be saved.",
         )
 
-    if job_record.result_json is None:
+    if not job.result_json:
         raise HTTPException(
-            status_code=400, detail=f"Fit job {job_id} has no results to save."
+            status_code=500,
+            detail=f"FitJob {job_id} completed but result_json is missing.",
         )
 
-    if job_record.meta_json is None:
-        raise HTTPException(
-            status_code=400, detail=f"Fit job {job_id} has no metadata."
+    # 2. Asset Persistence (Trace Files)
+    # Move/Copy trace files from temp to assets
+    temp_trace_dir = settings.TEMP_FITTING_TRACE_DIR / job_id
+    assets_trace_dir = settings.ASSETS_FITTING_TRACE_DIR / job_id
+    assets_trace_dir.mkdir(parents=True, exist_ok=True)
+
+    if temp_trace_dir.exists():
+        # Copy all files from temp to assets
+        for item in temp_trace_dir.iterdir():
+            if item.is_file():
+                shutil.copy2(item, assets_trace_dir / item.name)
+    else:
+        logger.warning(
+            f"Temp trace directory {temp_trace_dir} does not exist for job {job_id}."
         )
 
-    # 2. Parse payloads
+    # 3. Parse Meta & Result
     try:
-        result_payload = FitResultPayload.model_validate_json(job_record.result_json)
-        from app.schemas import SourceMetaBodyRequest
-
-        source_meta = SourceMetaBodyRequest.model_validate_json(job_record.meta_json)
-
-        # Also parse request to get priors for ModelComponent
-        fit_body = FitBodyRequest.model_validate_json(job_record.request_json)
-
+        source_meta = SourceMetaBodyRequest.model_validate_json(job.meta_json)
+        fit_result_payload = FitResultPayload.model_validate_json(job.result_json)
     except Exception as e:
-        logger.exception(f"Failed to parse JSON for job {job_id}: {e}")
-        raise HTTPException(
-            status_code=500, detail=f"Failed to parse fit job data: {e}"
-        )
+        logger.exception(f"Failed to parse job JSONs for {job_id}: {e}")
+        raise HTTPException(status_code=500, detail=f"Failed to parse job data: {e}")
 
+    # 4. Update/Create SourceCatalog
+    # Check if source exists
     source_id = source_meta.source_id
+    source = catalog_session.get(SourceCatalog, source_id)
 
-    # Determine user: explicit arg > job owner > None
-    final_user = user or job_record.user
+    if not source:
+        # Create new source
+        # Note: SourceCatalog requires ra, dec, pixel_x, pixel_y, ref_basename
+        # fit_body.extraction.source_meta has these fields.
+        # Ensure we handle potential Nones if the types mismatch, though simple cast should work if schema valid.
 
-    # 3. Create or update SourceCatalog entry
-    source_catalog = catalog_session.get(SourceCatalog, source_id)
+        # In SourceMetaBodyRequest: ra/dec/x/y are optional (None).
+        # In SourceCatalog: ra/dec/pixel_x/pixel_y are required (non-None).
+        # We must ensure they are present.
+        if None in [
+            source_meta.ra,
+            source_meta.dec,
+            source_meta.x,
+            source_meta.y,
+            source_meta.ref_basename,
+        ]:
+            raise HTTPException(
+                status_code=400,
+                detail="Source metadata is incomplete (ra, dec, x, y, ref_basename required for new catalog entry).",
+            )
 
-    if source_catalog is None:
-        source_catalog = SourceCatalog(
+        source = SourceCatalog(
             id=source_id,
             ra=source_meta.ra,
             dec=source_meta.dec,
+            pixel_x=int(round(source_meta.x)),
+            pixel_y=int(round(source_meta.y)),
             ref_basename=source_meta.ref_basename,
-            pixel_x=int(source_meta.x) if source_meta.x is not None else 0,
-            pixel_y=int(source_meta.y) if source_meta.y is not None else 0,
-            tags=tags,
             z=source_meta.z,
-            user=final_user,
+            user=job.user,
+            tags=tags,
         )
-        catalog_session.add(source_catalog)
-        catalog_session.flush()
-        logger.info(f"Created new source catalog entry for {source_id}")
+        catalog_session.add(source)
     else:
-        logger.info(f"Source catalog entry already exists for {source_id}")
-        if source_catalog.user is None and final_user is not None:
-            source_catalog.user = final_user
-            catalog_session.add(source_catalog)
+        # Update existing source tags if provided? Or merge?
+        # Requirement says "store into catalog.db", usually implies adding new fit result to it.
+        # We can update tags if new ones key provided
+        if tags:
+            current_tags = set(source.tags)
+            current_tags.update(tags)
+            source.tags = list(current_tags)
+            catalog_session.add(source)
 
-    # 4. Create FitResult (The Run)
+    # 5. Create FitResult
     fit_result = FitResult(
-        source_id=source_id,
         job_id=job_id,
-        best_model_name=result_payload.best_model_name,
-        request_json=fit_body.model_dump(mode="json"),
+        source_id=source_id,
+        request_json=job.request_json,
+        spectrum_json=job.spectrum_json,
+        best_model_name=fit_result_payload.best_model_name,
+        created_at=job.created_at,
     )
     catalog_session.add(fit_result)
-    catalog_session.flush()  # Get fit_result.id
+    catalog_session.commit()
+    catalog_session.refresh(fit_result)  # Get ID
 
-    # 5. Process Models and Components
-
-    # Asset Directories
-    # Structure: assets/fitting/trace/{job_id}
-    # Note: We use job_id in path now to avoid collisions
-    assets_traces_dir = settings.ASSETS_FITTING_TRACE_DIR / job_id
-    temp_traces_dir = settings.TEMP_FITTING_TRACE_DIR / job_id
-
-    assets_traces_dir.mkdir(parents=True, exist_ok=True)
-
-    # Copy Assets (Traces only, plots are generated on-demand)
-    if temp_traces_dir.exists():
-        for f in temp_traces_dir.iterdir():
-            if f.is_file():
-                shutil.copy2(f, assets_traces_dir / f.name)
-
-    # Populate Tables
-    for model_name, res in result_payload.results.items():
-        # Find corresponding fit config to get parameter structure
-        _ = next((m for m in fit_body.fit if m.model_name == model_name), None)
-
-        is_best = model_name == result_payload.best_model_name
+    # 6. Create ModelResult & ModelComponent
+    for model_name, res in fit_result_payload.results.items():
+        is_best = model_name == fit_result_payload.best_model_name
 
         model_result = ModelResult(
             fit_result_id=fit_result.id,
-            model_label=model_name,
+            model_name=model_name,
             waic=res.waic,
             waic_se=res.waic_se,
             is_best=is_best,
             trace_file=res.trace_filename,
         )
         catalog_session.add(model_result)
-        catalog_session.flush()
+        catalog_session.commit()
+        catalog_session.refresh(model_result)
 
-        # Populate Components
-        # We need to map fitted_models (list of FitModel objects) to ModelComponent
-        for model in res.fitted_models:
-            # Note: We dump the WHOLE model to JSON to preserve priors etc.
-            # This JSON includes 'posterior' now if present
-            params_json = model.model_dump(mode="json")
+        # Components
+        for comp in res.fitted_models:
+            # We need to extract physical params (amplitude, fwhm) for searchability.
+            # Mirror logic from get_fit_job_summary or direct extraction if model kind known.
 
-            # Extract Values and Errors from model.posterior
-            amplitude = None
-            fwhm_kms = None
+            amp = None
+            amp_err = None
+            fwhm = None
+            fwhm_err = None
 
-            amplitude_error = None
-            fwhm_kms_error = None
+            # Using GaussianPosterior / LinearPosterior logic if available
+            # The 'comp' is likely a FitModel (FitGenericModel/FitGaussianModel/FitLinearModel)
 
-            if model.posterior:
-                # Gaussian Posterior
-                if model.posterior.type == "gaussian":
-                    amplitude = model.posterior.amplitude
-                    fwhm_kms = model.posterior.fwhm_kms
+            if comp.kind == "gaussian" and comp.posterior:
+                amp = comp.posterior.amplitude
+                amp_err = comp.posterior.amplitude_error
+                fwhm = comp.posterior.fwhm_kms
+                fwhm_err = comp.posterior.fwhm_kms_error
 
-                    amplitude_error = model.posterior.amplitude_error
-                    fwhm_kms_error = model.posterior.fwhm_kms_error
+            # Parameters JSON is the full model dump
+            params_json = comp.model_dump(mode="json")
 
-                # Linear model: User requested to skip parameter promotion (allow fall through to None)
-
-            component = ModelComponent(
+            model_component = ModelComponent(
                 model_result_id=model_result.id,
-                component_label=model.name,
-                component_type=model.kind,
-                amplitude=amplitude,
-                amplitude_error=amplitude_error,
-                fwhm_kms=fwhm_kms,
-                fwhm_kms_error=fwhm_kms_error,
+                component_name=comp.name,
+                component_type=comp.kind,
+                physical_name=None,  # User can update later? Or parse from name?
+                amplitude=amp,
+                amplitude_error=amp_err,
+                fwhm_kms=fwhm,
+                fwhm_kms_error=fwhm_err,
                 parameters_json=params_json,
             )
-            catalog_session.add(component)
+            catalog_session.add(model_component)
 
+    # 7. Commit & Update Status
     catalog_session.commit()
-    logger.info(f"Saved fit result {job_id} for source {source_id}")
+
+    job.status = JobStatus.saved
+    cache_session.add(job)
+    cache_session.commit()
 
     return {
         "status": "success",
-        "job_id": job_id,
+        "message": f"Job {job_id} saved to catalog.",
         "source_id": source_id,
-        "message": "Saved to catalog.",
     }
 
 
@@ -236,7 +241,7 @@ async def list_catalog(
                 trace_url_dict = {}
                 for m in run.model_results:
                     if m.trace_file:
-                        trace_url_dict[m.model_label] = (
+                        trace_url_dict[m.model_name] = (
                             f"/assets/{run.job_id}/{m.trace_file}"
                         )
 

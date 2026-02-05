@@ -1,6 +1,6 @@
 from typing import Annotated
 from fastapi import Body, Depends, HTTPException
-from app.schemas import FitBodyRequest
+from app.schemas.fit import FitBodyRequest
 from app.dependencies.core import grismBoxDep, groupBoxDep, settingDep
 from app.dependencies.utils import complete_source_location_meta
 

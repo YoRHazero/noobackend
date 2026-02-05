@@ -5,7 +5,7 @@ import logging
 
 from jwstnoobfriend.navigation import FileBox
 from app.config import EnvironmentSettings
-from app.schemas import ExtractionConfigBodyRequest, FitConfiguration
+from app.schemas.fit import ExtractionConfigBodyRequest, FitConfiguration
 
 logger = logging.getLogger("noobackend.services.spectrum")
 
@@ -17,7 +17,7 @@ def _load_box(box_path: Path) -> FileBox:
 
 def extract_spectrum(
     extraction_request: ExtractionConfigBodyRequest,
-    fit_config: FitConfiguration,
+    fit_configs: list[FitConfiguration],
     settings: EnvironmentSettings,
 ) -> dict[str, np.ndarray] | None:
     """
@@ -29,10 +29,23 @@ def extract_spectrum(
     extraction_config = extraction_request.extraction_config
 
     if extraction_config.wavelength_range is None:
-        range_min = [model.range.min for model in fit_config.models if model.active]
-        range_max = [model.range.max for model in fit_config.models if model.active]
-        wavemin = max(range_min)
-        wavemax = min(range_max)
+        range_min = []
+        range_max = []
+        for fit_config in fit_configs:
+            range_min.extend(
+                [model.range.min for model in fit_config.models if model.active]
+            )
+            range_max.extend(
+                [model.range.max for model in fit_config.models if model.active]
+            )
+
+        if not range_min or not range_max:
+            msg = "No active models or wavelength ranges found."
+            logger.exception(msg)
+            raise ValueError(msg)
+        else:
+            wavemin = max(range_min)
+            wavemax = min(range_max)
     else:
         wavemin = extraction_config.wavelength_range.min
         wavemax = extraction_config.wavelength_range.max
@@ -48,10 +61,9 @@ def extract_spectrum(
         valid_threshold_length=10,
     )
     if len(extracted_result) == 0:
-        logger.error(
-            "No extracted spectrum found for the given source and wavelength range."
-        )
-        return None
+        msg = "No extracted spectrum found for the given source and wavelength range."
+        logger.exception(msg)
+        raise ValueError(msg)
     combined_spectrum = grism_box.resample_and_combine(
         extracted_result, grid_strategy="median", combine_method="mean"
     )

@@ -6,7 +6,7 @@ from app.dependencies import (
     sourceLocationMetaDep,
     refBasenameDep,
 )
-from app.schemas import (
+from app.schemas.source import (
     DispersionTraceResponse,
     ExtractedSpectrumResponse,
     SourcePositionResponse,

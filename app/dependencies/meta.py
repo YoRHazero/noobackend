@@ -1,7 +1,7 @@
 from typing import Annotated
 from fastapi import Depends, HTTPException, Query, Request
 import logging
-from app.schemas import SourcePositionMeta
+from app.schemas.source import SourcePositionMeta
 from app.dependencies.core import groupBoxDep, grismBoxDep, settingDep
 from app.dependencies.utils import complete_source_location_meta
 

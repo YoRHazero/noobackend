@@ -3,7 +3,7 @@ from sqlmodel import create_engine, SQLModel
 from sqlalchemy import event
 from app.config import get_env_settings
 from app.models.fitjob import FitJob
-from app.models.catalog import SourceCatalog, SpectralFitResult
+from app.models.catalog import SourceCatalog, FitResult, ModelResult, ModelComponent
 
 def _enable_wal_on_sqlite(dbapi_con, con_record):
     dbapi_con.execute('PRAGMA journal_mode=WAL;')
@@ -33,5 +33,10 @@ def create_databases_and_tables():
     catalog_engine = get_catalog_engine()
     SQLModel.metadata.create_all(
         bind=catalog_engine,
-        tables=[SourceCatalog.__table__, SpectralFitResult.__table__],
+        tables=[
+            SourceCatalog.__table__,
+            FitResult.__table__,
+            ModelResult.__table__,
+            ModelComponent.__table__,
+        ],
     )

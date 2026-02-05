@@ -1,6 +1,6 @@
 from sqlmodel import SQLModel, Field
 from datetime import datetime, timezone
-from app.schemas import JobStatus
+from app.schemas.fit import JobStatus
 
 
 class FitJob(SQLModel, table=True):
@@ -31,6 +31,9 @@ class FitJob(SQLModel, table=True):
     )
     error_msg: str | None = Field(
         default=None, description="The error message if the fitting job failed."
+    )
+    spectrum_json: str | None = Field(
+        default=None, description="The JSON string containing the extracted spectrum."
     )
     user: str | None = Field(
         default=None, index=True, description="The user who submitted this job."

@@ -4,6 +4,7 @@ from sqlmodel import Session
 from sqlalchemy.engine import Engine
 import pymc as pm
 import arviz as az
+import json
 
 from jwstnoobfriend.inference import (
     SpectralModelBuilder,
@@ -12,16 +13,14 @@ from jwstnoobfriend.inference import (
 )
 
 from app.config import EnvironmentSettings
-from app.schemas import (
+from app.schemas.fit import (
     FitBodyRequest,
     FitConfiguration,
-    ExtractionConfigBodyRequest,
     JobStatus,
     FitResultPayload,
     SingleModelFitResult,
-    PriorType,
 )
-from app.schemas.fit_models import GaussianPosterior, LinearPosterior
+from app.schemas.fit_models import GaussianPosterior, LinearPosterior, PriorType
 from app.database import get_cache_engine
 from app.models.fitjob import FitJob
 from app.services import spectrum
@@ -37,6 +36,7 @@ def update_job_status(
     status: JobStatus,
     result_payload: FitResultPayload | None = None,
     error: str | None = None,
+    spectrum_json: str | None = None,
 ):
     try:
         with Session(engine) as session:
@@ -47,6 +47,8 @@ def update_job_status(
                     job.result_json = result_payload.model_dump_json()
                 if error:
                     job.error_msg = error
+                if spectrum_json:
+                    job.spectrum_json = spectrum_json
                 session.add(job)
                 session.commit()
     except Exception as e:
@@ -241,23 +243,12 @@ def _calculate_statistics(
 
 def _run_single_fit_job(
     job_id: str,
-    extraction_request: ExtractionConfigBodyRequest,
+    wave: np.ndarray,
+    flux: np.ndarray,
+    err: np.ndarray,
     fit_config: FitConfiguration,
     settings: EnvironmentSettings,
 ) -> SingleModelFitResult | None:
-    # Use new spectrum service
-    spectrum_data = spectrum.extract_spectrum(
-        extraction_request=extraction_request,
-        fit_config=fit_config,
-        settings=settings,
-    )
-    if spectrum_data is None:
-        logger.error(f"Failed to extract spectrum for job {job_id}.")
-        return None
-
-    wave = spectrum_data["wavelength"]
-    flux = spectrum_data["flux_1d"]
-    err = spectrum_data["error_1d"]
 
     trace = _build_and_sample(
         wave=wave,
@@ -292,12 +283,42 @@ def run_fit_job(
 ):
     engine = get_cache_engine()
     try:
+        # 1. Parse Request
+        fit_request = FitBodyRequest.model_validate_json(request_json)
+
+        # 2. Extract Spectrum (Once for all models)
+        spectrum_data = spectrum.extract_spectrum(
+            extraction_request=fit_request.extraction,
+            fit_configs=fit_request.fit,
+            settings=settings,
+        )
+
+        if spectrum_data is None:
+            raise RuntimeError("Failed to extract spectrum (returned None).")
+
+        # 3. Serialize Spectrum Logic
+        # Convert numpy arrays to lists for JSON serialization
+        def _to_list(arr):
+            if isinstance(arr, np.ndarray):
+                return arr.tolist()
+            return arr
+
+        spectrum_dict_for_json = {k: _to_list(v) for k, v in spectrum_data.items()}
+        spectrum_json_str = json.dumps(spectrum_dict_for_json, ensure_ascii=False)
+
+        # 4. Update Status to Processing with Spectrum
         update_job_status(
             job_id=job_id,
             engine=engine,
             status=JobStatus.processing,
+            spectrum_json=spectrum_json_str,
         )
-        fit_request = FitBodyRequest.model_validate_json(request_json)
+
+        # 5. Prepare Data for Fit
+        wave = spectrum_data["wavelength"]
+        flux = spectrum_data["flux_1d"]
+        err = spectrum_data["error_1d"]
+
         fit_results_map = {}
         traces_map = {}  # To store traces for comparison
 
@@ -307,7 +328,9 @@ def run_fit_job(
             try:
                 result = _run_single_fit_job(
                     job_id=job_id,
-                    extraction_request=fit_request.extraction,
+                    wave=wave,
+                    flux=flux,
+                    err=err,
                     fit_config=fit_config,
                     settings=settings,
                 )

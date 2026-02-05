@@ -1,6 +1,6 @@
 from fastapi import APIRouter
 from app.dependencies import settingDep, clearBoxDep, groupBoxDep
-from app.schemas import GrismFootprintItem, ClearImageFiltersResponse
+from app.schemas.overview import GrismFootprintItem, ClearImageFiltersResponse
 from jwstnoobfriend.navigation import CompoundFootPrint
 
 router = APIRouter(

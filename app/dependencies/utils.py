@@ -1,7 +1,7 @@
 from fastapi import HTTPException
 from jwstnoobfriend.navigation import FileBox
 from app.config import EnvironmentSettings
-from app.schemas import SourcePositionMeta
+from app.schemas.source import SourcePositionMeta
 
 
 def complete_source_location_meta(

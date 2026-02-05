@@ -42,23 +42,16 @@ class SourceCatalog(SourceCatalogBase, table=True):
         sa_relationship_kwargs={"cascade": "all, delete"},
     )
 
-    # Backward compatibility helper if needed, but better to migrate
-    @property
-    def spectral_fit_results(self):
-        return self.fit_results
-
 
 # -------------------------------- New Schema -------------------------------- #
 
 
-class FitResult(SQLModel, table=True):
+class FitResultBase(SQLModel):
     """
     Represents a single submission of a fitting job.
     One source can have multiple fit results (different trials).
     """
 
-    id: int | None = Field(default=None, primary_key=True)
-    source_id: str = Field(foreign_key="sourcecatalog.id", index=True)
     job_id: str = Field(
         index=True, unique=True, description="UUID from the execution engine"
     )
@@ -68,9 +61,19 @@ class FitResult(SQLModel, table=True):
         default=None, description="Name of the model determined to be best"
     )
 
-    global_priors: dict | None = Field(
-        default=None, sa_type=JSON, description="Global constraints if any"
+    request_json: str | None = Field(
+        default=None,
+        description="The JSON string containing the fitting request parameters.",
     )
+
+    spectrum_json: str | None = Field(
+        default=None, description="The JSON string containing the extracted spectrum."
+    )
+
+
+class FitResult(FitResultBase, table=True):
+    id: int | None = Field(default=None, primary_key=True)
+    source_id: str = Field(foreign_key="sourcecatalog.id", index=True)
 
     # Relationships
     source: SourceCatalog = Relationship(back_populates="fit_results")
@@ -83,17 +86,15 @@ class FitResult(SQLModel, table=True):
         return next((m for m in self.model_results if m.is_best), None)
 
 
-class ModelResult(SQLModel, table=True):
+class ModelResultBase(SQLModel):
     """
     Represents one specific model configuration (e.g. 'Double Gaussian') within a run.
     Stores the quality metrics.
     """
 
-    id: int | None = Field(default=None, primary_key=True)
-    fit_result_id: int = Field(foreign_key="fitresult.id", index=True)
-
-    model_label: str = Field(
-        index=True, description="System label, e.g. 'broad_line_fit'"
+    model_name: str = Field(
+        index=True,
+        description="Model name, the name of the fit configuration, e.g. 'double_gaussian'",
     )
 
     # Metrics
@@ -106,6 +107,11 @@ class ModelResult(SQLModel, table=True):
         default=None, description="Filename of the trace file (relative to assets)"
     )
 
+
+class ModelResult(ModelResultBase, table=True):
+    id: int | None = Field(default=None, primary_key=True)
+    fit_result_id: int = Field(foreign_key="fitresult.id", index=True)
+
     # Relationships
     fit_result: FitResult = Relationship(back_populates="model_results")
     components: list["ModelComponent"] = Relationship(
@@ -113,16 +119,13 @@ class ModelResult(SQLModel, table=True):
     )
 
 
-class ModelComponent(SQLModel, table=True):
+class ModelComponentBase(SQLModel):
     """
     Represents a mathematical component (Linear, Gaussian) of a global model.
     Stores physical parameters extracted for queryability.
     """
 
-    id: int | None = Field(default=None, primary_key=True)
-    model_result_id: int = Field(foreign_key="modelresult.id", index=True)
-
-    component_label: str = Field(..., description="System label, e.g. 'g1'")
+    component_name: str = Field(..., description="Component name, e.g. 'gaussian 1'")
     component_type: str = Field(..., description="Type, e.g. 'gaussian', 'linear'")
 
     physical_name: str | None = Field(
@@ -142,6 +145,11 @@ class ModelComponent(SQLModel, table=True):
 
     # Full config (Priors, Initial Values)
     parameters_json: dict = Field(default_factory=dict, sa_type=JSON)
+
+
+class ModelComponent(ModelComponentBase, table=True):
+    id: int | None = Field(default=None, primary_key=True)
+    model_result_id: int = Field(foreign_key="modelresult.id", index=True)
 
     # Relationships
     model_result: ModelResult = Relationship(back_populates="components")
