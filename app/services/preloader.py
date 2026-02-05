@@ -283,26 +283,49 @@ class PreloaderService:
         """Compute emission mask (CPU-intensive, runs in thread pool)."""
         x_size = ref_cutout.x_bounds[1] - ref_cutout.x_bounds[0]
         y_size = ref_cutout.y_bounds[1] - ref_cutout.y_bounds[0]
-        mask_array = np.zeros((len(group_box), y_size, x_size), dtype=bool)
+
+        # Determine dtype based on number of frames
+        num_frames = len(group_box)
+        if num_frames <= 8:
+            dtype = np.uint8
+            dtype_str = "uint8"
+        elif num_frames <= 16:
+            dtype = np.uint16
+            dtype_str = "uint16"
+        elif num_frames <= 32:
+            dtype = np.uint32
+            dtype_str = "uint32"
+        else:
+            dtype = np.uint32
+            dtype_str = "uint32"
+
+        mask_array = np.zeros((y_size, x_size), dtype=dtype)
 
         for i, grism_info in enumerate(group_box.info_list):
+            if i >= 32:
+                break  # Limit to 32 frames for bitmask safety
+
             cover = grism_info[grism_stage]
             emission_only, _ = subtract_continuum(
                 cover.data, lam=1.0e4, p=0.05, pupil="GRISMR"
             )
-            emission_mask = create_emission_mask(emission_only)
-            mask_reprojected = ref_cutout.get_cutout(
-                emission_mask, wcs=cover.wcs, extract_type="GRISM"
+            # Use method="reproject" to avoid shape mismatch
+            emission_only_reprojected = ref_cutout.get_cutout(
+                emission_only, wcs=cover.wcs, extract_type="GRISM", method="reproject"
             )
-            final_mask = filter_dilated_mask(np.nan_to_num(mask_reprojected, nan=0.0))
-            mask_array[i] = final_mask
+            emission_mask = create_emission_mask(emission_only_reprojected)
+            final_mask = filter_dilated_mask(emission_mask)
 
-        mask_uint8 = np.round(np.sum(mask_array, axis=0)).astype(np.uint8)
+            # Add bit for this frame
+            bit_val = dtype(1 << i)
+            mask_array |= (final_mask > 0).astype(dtype) * bit_val
 
         return {
-            "mask": mask_uint8,
+            "mask": mask_array,
             "x_start": ref_cutout.x_bounds[0],
             "x_end": ref_cutout.x_bounds[1],
             "y_start": ref_cutout.y_bounds[0],
             "y_end": ref_cutout.y_bounds[1],
+            "num_frames": num_frames,
+            "dtype_str": dtype_str,
         }

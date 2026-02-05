@@ -29,6 +29,8 @@ async def source_position(
     source_location: sourceLocationMetaDep,
     group_id: int | None = None,
 ):
+    if source_location.ref_basename is None:
+        raise HTTPException(status_code=422, detail="Ref basename is invalid.")
     sky_coord = SkyCoord(source_location.ra, source_location.dec, unit="deg")
     source_response = SourcePositionResponse(
         ref_basename=source_location.ref_basename,
@@ -84,6 +86,8 @@ async def dispersion_trace(
         ),
     ] = None,
 ):
+    if ref_basename is None:
+        raise HTTPException(status_code=422, detail="Ref basename is invalid.")
     stage_grism = settings.grism_products_stage
     if wavemin is None:
         wavemin = 3.8
@@ -165,6 +169,11 @@ def extract_spectrum(
     ] = "GRISMR",
 ):
     ra, dec = source_location.ra, source_location.dec
+    if ra is None or dec is None:
+        raise HTTPException(
+            status_code=422,
+            detail="Cannot derive RA and Dec from the source location.",
+        )
     grism_stage = settings.grism_products_stage
     extracted_results = grism_box.extract(
         ra=ra,

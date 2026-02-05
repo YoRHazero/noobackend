@@ -3,7 +3,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from pathlib import Path
 from app.startup import lifespan
-from app.routers import overview, image, wfss, source, fit
+from app.routers import overview, image, wfss, source, fit, catalog, plot
 from app.logconfig import setup_logging
 
 app_description = """
@@ -55,4 +55,6 @@ app.include_router(image.router)
 app.include_router(wfss.router)
 app.include_router(source.router)
 app.include_router(fit.router)
+app.include_router(catalog.router)
+app.include_router(plot.router)
 setup_logging()
