@@ -156,6 +156,23 @@ class ModelSummary(BaseModel):
     components: list[ComponentSummary]
 
 
+class FitSourceSummary(BaseModel):
+    """
+    Summary of source information.
+    """
+
+    source_id: str
+    ra: float | None = None
+    dec: float | None = None
+    ra_hms: str | None = None
+    dec_dms: str | None = None
+    x: float | None = None
+    y: float | None = None
+    z: float | None = None
+    ref_basename: str | None = None
+    group_id: int | None = None
+
+
 class FitJobSummaryResponse(BaseModel):
     """
     Detailed scientific summary of a completed fit job.
@@ -164,4 +181,5 @@ class FitJobSummaryResponse(BaseModel):
     job_id: str
     created_at: str | None = None  # ISO format string or datetime
     best_model_name: str | None = None
+    source: FitSourceSummary | None = None
     results: list[ModelSummary]

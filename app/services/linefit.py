@@ -197,8 +197,15 @@ def _calculate_statistics(
                         model.x0
                     )  # Standard practice: use input value for fixed params
 
-                    k_err = float(summary_df.loc[f"{model.name}_k", "sd"])
-                    b_err = float(summary_df.loc[f"{model.name}_b", "sd"])
+                    # Use HDI half-width as error estimate: (eti_84% - eti_16%) / 2
+                    k_err = (
+                        float(summary_df.loc[f"{model.name}_k", "eti_84%"])
+                        - float(summary_df.loc[f"{model.name}_k", "eti_16%"])
+                    ) / 2
+                    b_err = (
+                        float(summary_df.loc[f"{model.name}_b", "eti_84%"])
+                        - float(summary_df.loc[f"{model.name}_b", "eti_16%"])
+                    ) / 2
                     x0_err = None  # Fixed parameter has no error
 
                     model.posterior = LinearPosterior(
@@ -215,9 +222,19 @@ def _calculate_statistics(
                     mu_val = float(summary_df.loc[f"{model.name}_mu", "median"])
                     sigma_val = float(summary_df.loc[f"{model.name}_sigma", "median"])
 
-                    amp_err = float(summary_df.loc[f"{model.name}_amplitude", "sd"])
-                    mu_err = float(summary_df.loc[f"{model.name}_mu", "sd"])
-                    sigma_err = float(summary_df.loc[f"{model.name}_sigma", "sd"])
+                    # Use HDI half-width as error estimate
+                    amp_err = (
+                        float(summary_df.loc[f"{model.name}_amplitude", "eti_84%"])
+                        - float(summary_df.loc[f"{model.name}_amplitude", "eti_16%"])
+                    ) / 2
+                    mu_err = (
+                        float(summary_df.loc[f"{model.name}_mu", "eti_84%"])
+                        - float(summary_df.loc[f"{model.name}_mu", "eti_16%"])
+                    ) / 2
+                    sigma_err = (
+                        float(summary_df.loc[f"{model.name}_sigma", "eti_84%"])
+                        - float(summary_df.loc[f"{model.name}_sigma", "eti_16%"])
+                    ) / 2
 
                     model.posterior = GaussianPosterior(
                         amplitude=amp_val,

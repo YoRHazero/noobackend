@@ -7,6 +7,8 @@ from app.schemas.fit import (
     FitResultPayload,
     ModelSummary,
     ComponentSummary,
+    FitSourceSummary,
+    SourceMetaBodyRequest,
 )
 from concurrent.futures import ProcessPoolExecutor
 
@@ -14,6 +16,8 @@ from app.dependencies import fitBodyDep, cacheSessionDep, settingDep
 from app.models.fitjob import FitJob
 from app.services.linefit import run_fit_job
 from sqlmodel import select, desc
+from astropy.coordinates import SkyCoord
+import astropy.units as u
 import logging
 
 logger = logging.getLogger("noobackend.routers.fit")
@@ -200,13 +204,78 @@ async def get_fit_job_summary(
             )
             summary_results.append(m_sum)
 
+        # 3. Construct Source Summary
+        source_summary = None
+        if job_record.meta_json:
+            try:
+                meta = SourceMetaBodyRequest.model_validate_json(job_record.meta_json)
+
+                ra_hms = None
+                dec_dms = None
+                if meta.ra is not None and meta.dec is not None:
+                    sky_coord = SkyCoord(meta.ra, meta.dec, unit=u.deg)
+                    ra_hms = sky_coord.ra.to_string(
+                        unit="hourangle", sep=":", precision=3
+                    )
+                    dec_dms = sky_coord.dec.to_string(
+                        sep=":", precision=2, alwayssign=True
+                    )
+
+                source_summary = FitSourceSummary(
+                    source_id=meta.source_id,
+                    ra=meta.ra,
+                    dec=meta.dec,
+                    ra_hms=ra_hms,
+                    dec_dms=dec_dms,
+                    x=meta.x,
+                    y=meta.y,
+                    z=meta.z,
+                    ref_basename=meta.ref_basename,
+                    group_id=meta.group_id,
+                )
+            except Exception as e:
+                logger.warning(f"Failed to parse source metadata for job {job_id}: {e}")
+
         return FitJobSummaryResponse(
             job_id=job_id,
             created_at=str(job_record.created_at),
             best_model_name=internal_payload.best_model_name,
             results=summary_results,
+            source=source_summary,
         )
 
     except Exception as e:
         logger.exception(f"Failed to generate summary for job {job_id}: {e}")
         raise HTTPException(status_code=500, detail=f"Failed to generate summary: {e}")
+
+
+@router.delete("/fitjob/{job_id}/")
+def delete_fit_job_from_cache(
+    job_id: str,
+    cache_session: cacheSessionDep,
+):
+    """
+    Delete a fit job from the cache/database.
+    """
+    try:
+        job_record = cache_session.get(FitJob, job_id)
+    except Exception as e:
+        logger.exception(f"Failed to retrieve fit job {job_id} from cache: {e}")
+        raise HTTPException(status_code=500, detail="Database access failed")
+
+    if job_record is None:
+        raise HTTPException(
+            status_code=404, detail=f"Fit job with ID {job_id} not found."
+        )
+
+    try:
+        cache_session.delete(job_record)
+        cache_session.commit()
+    except Exception as e:
+        logger.exception(f"Failed to delete fit job {job_id} from cache: {e}")
+        cache_session.rollback()
+        raise HTTPException(
+            status_code=500, detail="Failed to delete fit job from cache"
+        )
+
+    return {"detail": f"Fit job {job_id} deleted successfully."}

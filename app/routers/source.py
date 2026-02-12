@@ -17,7 +17,8 @@ import warnings
 from astroquery.ipac.ned import Ned
 import astropy.units as u
 import urllib.parse
-
+import logging
+logger = logging.getLogger("noobackend.routers.source")
 router = APIRouter(
     prefix="/source",
     tags=["source"],
@@ -219,6 +220,7 @@ def ned_search(
         try:
             result_table = Ned.query_region(coord, radius=radius * u.arcsec)
         except Exception as e:
+            logger.exception(f"NED query failed: {str(e)}")
             raise HTTPException(status_code=500, detail=f"NED query failed: {str(e)}")
 
     response = []
