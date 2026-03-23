@@ -9,9 +9,12 @@ from app.dependencies import cacheSessionDep, catalogSessionDep, settingDep
 from app.models.fitjob import FitJob, JobStatus
 from app.models.catalog import SourceCatalog, FitResult, ModelResult, ModelComponent
 from app.schemas.catalog import (
-    PaginatedCatalogResponse,
-    CatalogItemResponse,
+    PaginatedCatalogListResponse,
+    CatalogItemListResponse,
+    CatalogSourceDetailResponse,
+    FitResultDetailResponse,
     FitResultSummary,
+    CatalogUpdateBody,
 )
 from app.schemas.fit import FitResultPayload, SourceMetaBodyRequest
 
@@ -201,7 +204,7 @@ async def save_fit_result(
     }
 
 
-@router.get("/", response_model=PaginatedCatalogResponse)
+@router.get("/", response_model=PaginatedCatalogListResponse)
 async def list_catalog(
     catalog_session: catalogSessionDep,
     page: Annotated[int, Query(ge=1)] = 1,
@@ -210,9 +213,8 @@ async def list_catalog(
     user: str | None = None,
 ):
     # Determine basic source list
-    statement = select(SourceCatalog).options(
-        selectinload(SourceCatalog.fit_results).selectinload(FitResult.model_results)
-    )
+    # Optimize: Only load fit_results to get count/latest, don't need deeply nested ModelResults
+    statement = select(SourceCatalog).options(selectinload(SourceCatalog.fit_results))
 
     if user:
         statement = statement.where(SourceCatalog.user == user)
@@ -230,37 +232,150 @@ async def list_catalog(
     response_items = []
     for source in results:
         item_data = source.model_dump()
-
-        fit_history = []
+        fit_count = len(source.fit_results)
+        latest_job_id = None
+        latest_job_status = None
 
         if source.fit_results:
             # Sort by created_at desc
             runs = sorted(source.fit_results, key=lambda x: x.created_at, reverse=True)
+            latest_run = runs[0]
+            latest_job_id = latest_run.job_id
+            latest_job_status = "saved"
 
-            for run in runs:
-                trace_url_dict = {}
-                for m in run.model_results:
-                    if m.trace_file:
-                        trace_url_dict[m.model_name] = (
-                            f"/assets/{run.job_id}/{m.trace_file}"
-                        )
+        extra_fields = {
+            "fit_count": fit_count,
+            "latest_job_id": latest_job_id,
+            "latest_job_status": latest_job_status,
+        }
 
-                fit_history.append(
-                    FitResultSummary(
-                        job_id=run.job_id,
-                        created_at=run.created_at,
-                        best_model_name=run.best_model_name,
-                        trace_url_dict=trace_url_dict,
-                    )
-                )
+        response_items.append(CatalogItemListResponse(**item_data, **extra_fields))
 
-        extra_fields = {"fit_history": fit_history}
-
-        response_items.append(CatalogItemResponse(**item_data, **extra_fields))
-
-    return PaginatedCatalogResponse(
+    return PaginatedCatalogListResponse(
         total=total, page=page, page_size=page_size, items=response_items
     )
+
+
+@router.get("/{source_id}/", response_model=CatalogSourceDetailResponse)
+async def get_catalog_source(
+    source_id: str,
+    catalog_session: catalogSessionDep,
+):
+    # Eager load fit_results and model_results to avoid N+1
+    statement = (
+        select(SourceCatalog)
+        .where(SourceCatalog.id == source_id)
+        .options(
+            selectinload(SourceCatalog.fit_results).selectinload(
+                FitResult.model_results
+            )
+        )
+    )
+    source = catalog_session.exec(statement).first()
+
+    if not source:
+        raise HTTPException(
+            status_code=404, detail=f"Source catalog entry {source_id} not found."
+        )
+
+    # We need to construct FitResultSummary list
+    fit_history = []
+    # Force sort
+    runs = sorted(source.fit_results, key=lambda x: x.created_at, reverse=True)
+
+    for run in runs:
+        trace_url_dict = {}
+        # Now model_results should be loaded
+        for m in run.model_results:
+            if m.trace_file:
+                trace_url_dict[m.model_name] = f"/assets/{run.job_id}/{m.trace_file}"
+
+        fit_history.append(
+            FitResultSummary(
+                job_id=run.job_id,
+                created_at=run.created_at,
+                best_model_name=run.best_model_name,
+                trace_url_dict=trace_url_dict,
+            )
+        )
+
+    return CatalogSourceDetailResponse(**source.model_dump(), fit_history=fit_history)
+
+
+@router.get("/results/{job_id}/", response_model=FitResultDetailResponse)
+async def get_fit_result(
+    job_id: str,
+    catalog_session: catalogSessionDep,
+):
+    # Fetch FitResult with full hierarchy
+    statement = (
+        select(FitResult)
+        .where(FitResult.job_id == job_id)
+        .options(
+            selectinload(FitResult.model_results).selectinload(ModelResult.components)
+        )
+    )
+    result = catalog_session.exec(statement).first()
+
+    if not result:
+        raise HTTPException(
+            status_code=404, detail=f"FitResult with Job ID {job_id} not found."
+        )
+
+    return result
+
+
+@router.patch("/{source_id}/", response_model=CatalogSourceDetailResponse)
+async def patch_catalog_source(
+    source_id: str,
+    update_body: CatalogUpdateBody,
+    catalog_session: catalogSessionDep,
+):
+    # Fetch source
+    # Eager load fit_results to return the detail response
+    statement = (
+        select(SourceCatalog)
+        .where(SourceCatalog.id == source_id)
+        .options(selectinload(SourceCatalog.fit_results))
+    )
+    source = catalog_session.exec(statement).first()
+
+    if not source:
+        raise HTTPException(
+            status_code=404, detail=f"Source catalog entry {source_id} not found."
+        )
+
+    # Update fields
+    if update_body.user is not None:
+        source.user = update_body.user
+    if update_body.z is not None:
+        source.z = update_body.z
+    if update_body.tags is not None:
+        source.tags = update_body.tags
+
+    catalog_session.add(source)
+    catalog_session.commit()
+    catalog_session.refresh(source)
+
+    # Construct response
+    fit_history = []
+    runs = sorted(source.fit_results, key=lambda x: x.created_at, reverse=True)
+    for run in runs:
+        trace_url_dict = {}
+        for m in run.model_results:
+            if m.trace_file:
+                trace_url_dict[m.model_name] = f"/assets/{run.job_id}/{m.trace_file}"
+
+        fit_history.append(
+            FitResultSummary(
+                job_id=run.job_id,
+                created_at=run.created_at,
+                best_model_name=run.best_model_name,
+                trace_url_dict=trace_url_dict,
+            )
+        )
+
+    return CatalogSourceDetailResponse(**source.model_dump(), fit_history=fit_history)
 
 
 @router.delete("/{source_id}/")
